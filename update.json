@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "sha256": "f6ebef9ffb54b05d1cc6c8238ccb3262396eb401ea5037914d63fa21ed99bc39",
-  "signature": "9160f94a34123a17beeead143bcf67de1c4ec4c12b9b9149d6c942656b6ce2ea7f8ef05fa956997189d2e29c4233335f5ad64f40ff4f3995d8ccf590c2096b06",
-  "size": 6234010,
-  "url": "https://github.com/jmpijll/smb-companion/releases/download/v0.5.0/smb-companion-v0.5.0-setup.exe",
-  "version": "0.5.0"
+  "sha256": "571fd314083e55b4ea584f100be02dba9b493d686be2c50cd783419831e95d5d",
+  "signature": "e2aeaeccb3efb24eacba10763af0bc073dbefed2cb37d0438af2b3a17b5019609157e5c2171462fd467ce631e75df1088a985c5936345c6cc14115d814692b09",
+  "size": 5632850,
+  "url": "https://github.com/jmpijll/smb-companion/releases/download/v0.6.0/smb-companion-v0.6.0-setup.exe",
+  "version": "0.6.0"
 }
