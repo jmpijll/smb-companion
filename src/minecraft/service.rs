@@ -399,7 +399,8 @@ fn background(config: &Settings, view: &Arc<Mutex<View>>) -> Result<(), String> 
     if !i.ready {
         return Ok(());
     }
-    update_profile(config, &i, false, true, view)
+    let _ = update_profile(config, &i, false, true, view)?;
+    Ok(())
 }
 
 fn channel_location() -> String {
@@ -520,7 +521,7 @@ fn update_profile(
     explicit: bool,
     only_if_needed: bool,
     view: &Arc<Mutex<View>>,
-) -> Result<(), String> {
+) -> Result<Option<Instance>, String> {
     let _operation = Operation::acquire()?;
     if system::minecraft_running() {
         return Err(
@@ -549,14 +550,17 @@ fn synchronize(
     source: &Source,
     busy: impl Fn() -> bool,
     revalidate: impl Fn() -> Result<Instance, String>,
-) -> Result<(), String> {
+) -> Result<Option<Instance>, String> {
     if busy() {
         return Err("Minecraft or another Java app is running".into());
     }
     let lock = pack::ProfileLock::acquire(&i.directory)?;
     pack::recover(&lock, &busy)?;
-    let managed = pack::load_version(&lock)?;
-    let installed = managed.as_deref().unwrap_or(&i.imported_version);
+    let managed = pack::snapshot(&lock)?;
+    let installed = managed
+        .as_ref()
+        .map(|(v, _)| v.as_str())
+        .unwrap_or(&i.imported_version);
     channel::version(installed)?;
     let channel = source.channel()?;
     let wanted = target(&channel, installed, explicit)?;
@@ -571,7 +575,7 @@ fn synchronize(
     }
     // Scheduled checks leave a pack the server still accepts exactly as it is.
     if only_if_needed && wanted.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let current=channel.find(installed).ok_or("The stable channel has no exact archive for this installed pack. Import a supported stable SMB pack in Modrinth before enabling updates.")?;
     let chosen = wanted.unwrap_or(current);
@@ -580,50 +584,79 @@ fn synchronize(
     if i.sync_resources {
         return Err("Turn off Modrinth resource-pack synchronization for this instance before enabling SMB pack updates. Your resources have not been changed.".into());
     }
-    let mut old_pack = source.archive(current)?;
-    filter_native(&mut old_pack, i);
-    let mut owned = if managed.is_some() {
-        pack::owned_files(&lock)?
-    } else {
-        baseline(&old_pack, &i.directory)
+    let (mut owned, mut next) = match managed {
+        Some((_, owned)) => {
+            if owned.keys().any(|p| {
+                i.sync_options && p == "options.txt" || i.sync_servers && p == "servers.dat"
+            }) {
+                return Err("Modrinth synchronization now overlaps SMB-owned options or servers. Turn off that native sync setting before updating this managed instance.".into());
+            }
+            // Skip loading/hashing the previous archive when ownership already
+            // comes from state.json.
+            (owned, source.archive(chosen)?)
+        }
+        None => {
+            let mut old_pack = source.archive(current)?;
+            filter_native(&mut old_pack, i);
+            let owned = baseline(&old_pack, &i.directory);
+            let next = if chosen.version == current.version {
+                old_pack
+            } else {
+                source.archive(chosen)?
+            };
+            (owned, next)
+        }
     };
-    if managed.is_some()
-        && owned
-            .keys()
-            .any(|p| i.sync_options && p == "options.txt" || i.sync_servers && p == "servers.dat")
-    {
-        return Err("Modrinth synchronization now overlaps SMB-owned options or servers. Turn off that native sync setting before updating this managed instance.".into());
-    }
     owned.retain(|p, _| {
         !(i.sync_options && p == "options.txt" || i.sync_servers && p == "servers.dat")
     });
-    let mut next = if chosen.version == current.version {
-        old_pack
-    } else {
-        source.archive(chosen)?
-    };
     filter_native(&mut next, i);
     {
         let mut v = view.lock().unwrap();
         v.busy = true;
         v.title = "Updating".into();
     }
-    let files = source.materialize(&next, &owned, &i.directory)?;
-    // Re-read authoritative native profile metadata after downloads, before any mutation.
-    let fresh = revalidate()?;
-    if fresh.directory != i.directory
-        || fresh.minecraft != i.minecraft
-        || fresh.loader != i.loader
-        || fresh.loader_version != i.loader_version
-        || fresh.sync_options != i.sync_options
-        || fresh.sync_resources != i.sync_resources
-        || fresh.sync_servers != i.sync_servers
-    {
-        return Err(
-            "The Modrinth instance changed during the check. Refresh and try again.".into(),
-        );
-    }
-    let report = pack::apply(&lock, &owned, &files, &chosen.version, explicit, busy)?;
+    let entries: Vec<pack::PackEntry> = next
+        .iter()
+        .filter(|(p, e)| {
+            !e.optional || owned.contains_key(p.as_str()) || i.directory.join(p).exists()
+        })
+        .map(|(p, e)| pack::PackEntry {
+            path: p.clone(),
+            sha512: e.sha512.clone(),
+            size: e.size(),
+            mutable: e.mutable,
+        })
+        .collect();
+    let revalidated = std::cell::RefCell::new(None);
+    let report = pack::apply(
+        &lock,
+        &owned,
+        &entries,
+        &chosen.version,
+        explicit,
+        busy,
+        |needed| {
+            let sources = source.materialize_needed(&next, needed)?;
+            // Re-read authoritative native profile metadata after downloads, before any mutation.
+            let fresh = revalidate()?;
+            if fresh.directory != i.directory
+                || fresh.minecraft != i.minecraft
+                || fresh.loader != i.loader
+                || fresh.loader_version != i.loader_version
+                || fresh.sync_options != i.sync_options
+                || fresh.sync_resources != i.sync_resources
+                || fresh.sync_servers != i.sync_servers
+            {
+                return Err(
+                    "The Modrinth instance changed during the check. Refresh and try again.".into(),
+                );
+            }
+            *revalidated.borrow_mut() = Some(fresh);
+            Ok(sources)
+        },
+    )?;
+    source.gc(&next, chosen);
     if report.written + report.removed > 0 {
         system::log(&format!(
             "Minecraft pack updated to {} ({} written, {} removed, {} kept as the player left them).",
@@ -631,7 +664,7 @@ fn synchronize(
         ));
     }
     view.lock().unwrap().version = chosen.version.clone();
-    Ok(())
+    Ok(revalidated.into_inner())
 }
 fn perform(config: &Settings, action: Action, view: &Arc<Mutex<View>>) -> Result<(), String> {
     let (executable, i) = selected(config)?;
@@ -639,21 +672,25 @@ fn perform(config: &Settings, action: Action, view: &Arc<Mutex<View>>) -> Result
         return Err("Modrinth is still installing SMB".into());
     }
     if !matches!(action, Action::Play) {
-        return update_profile(config, &i, matches!(action, Action::Repair), false, view);
+        let _ = update_profile(config, &i, matches!(action, Action::Repair), false, view)?;
+        return Ok(());
     }
     // Play: bring the pack up to date, then hand over to Modrinth. An update
     // that can't run now never stands between the player and the game.
-    if config.automatic {
+    let fresh = if config.automatic {
         match update_profile(config, &i, false, false, view) {
-            Ok(()) => {}
+            Ok(Some(revalidated)) => revalidated,
+            Ok(None) => selected(config)?.1,
             Err(e) if e.starts_with(NEW_RUNTIME) => return install(view),
             Err(e) => {
                 system::log(&format!("Minecraft pack not updated before play: {e}"));
                 view.lock().unwrap().error = e;
+                selected(config)?.1
             }
         }
-    }
-    let (_, fresh) = selected(config)?;
+    } else {
+        i.clone()
+    };
     if fresh.directory != i.directory {
         return Err("The SMB instance in Modrinth changed; press Play again".into());
     }
@@ -679,13 +716,14 @@ pub fn prelaunch() -> Result<(), String> {
     if !config.direct_hook || !config.automatic {
         return ensure_consistent(&i.directory);
     }
-    update_profile(
+    let _ = update_profile(
         &config,
         &i,
         false,
         false,
         &Arc::new(Mutex::new(View::default())),
-    )
+    )?;
+    Ok(())
 }
 fn validate_hook_directory(selected: &Path, provided: &Path) -> Result<(), String> {
     let provided = provided
@@ -901,14 +939,21 @@ mod integration_tests {
             pack::apply(
                 &lock,
                 &BTreeMap::new(),
-                &[pack::PackFile {
+                &[pack::PackEntry {
                     path: "mods/a.jar".into(),
-                    bytes: b"old".to_vec(),
+                    sha512: channel::hash512(b"old"),
+                    size: 3,
                     mutable: false,
                 }],
                 "0.5.0",
                 false,
                 || false,
+                |_| {
+                    Ok(BTreeMap::from([(
+                        "mods/a.jar".into(),
+                        pack::PackSource::Inline(b"old".to_vec()),
+                    )]))
+                },
             )
             .unwrap();
         }
@@ -1209,16 +1254,141 @@ mod integration_tests {
         let source = Source::new(p, temp.0.join("cache"));
         let channel = source.channel().unwrap();
         let pack = source.archive(&channel.pack).unwrap();
-        let files = source
-            .materialize(&pack, &BTreeMap::new(), &temp.0.join("profile"))
-            .unwrap();
+        let needed: Vec<&str> = pack.keys().map(String::as_str).collect();
+        let files = source.materialize_needed(&pack, &needed).unwrap();
+        let total: u64 = needed.iter().map(|p| pack[*p].size()).sum();
         println!(
             "Verified real SMB {}: {} staged files, {} bytes; no installed profile changed",
             channel.pack.version,
             files.len(),
-            files.iter().map(|f| f.bytes.len()).sum::<usize>()
+            total
         );
         assert!(!files.is_empty());
+    }
+}
+#[cfg(test)]
+mod win_c_tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "smb-winc-svc-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(p.join("profile/mods")).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn archive(dir: &Path, v: &str, files: &[(&str, &[u8])]) -> PackRef {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("modrinth.index.json", opts).unwrap();
+        zip.write_all(
+            serde_json::to_vec(&serde_json::json!({
+                "formatVersion": 1, "game": "minecraft", "name": "SMB", "versionId": v,
+                "dependencies": { "minecraft": "26.3", "fabric-loader": "0.20.1" },
+                "files": []
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        for (path, bytes) in files {
+            zip.start_file(format!("overrides/{path}"), opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        let b = zip.finish().unwrap().into_inner();
+        let name = format!("smb-{v}.mrpack");
+        fs::write(dir.join(&name), &b).unwrap();
+        PackRef {
+            version: v.into(),
+            min_version: "0.18.1".into(),
+            url: name,
+            sha256: channel::hash256(&b),
+            size: b.len() as u64,
+            minecraft: "26.3".into(),
+            loader: "fabric".into(),
+            loader_version: "0.20.1".into(),
+        }
+    }
+    #[test]
+    fn managed_upgrade_skips_previous_archive_and_gc_prunes_old_cache() {
+        let t = Temp::new();
+        let profile = t.0.join("profile");
+        let cache = t.0.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let old_ref = archive(&t.0, "0.18.1", &[("mods/a.jar", b"old")]);
+        let new_ref = archive(&t.0, "0.18.2", &[("mods/a.jar", b"new")]);
+        // Delete old_ref archive so synchronize can only succeed if source.archive(current) is skipped.
+        fs::remove_file(t.0.join(&old_ref.url)).unwrap();
+        // Place superseded archive and orphaned blob in cache.
+        let old_cached_archive = cache.join(format!("{}.mrpack", old_ref.sha256));
+        let orphan_blob = cache.join("d".repeat(128));
+        fs::write(&old_cached_archive, b"stale").unwrap();
+        fs::write(&orphan_blob, b"stale-blob").unwrap();
+        let chan = t.0.join("stable.json");
+        fs::write(
+            &chan,
+            serde_json::to_vec(&Channel {
+                schema: 1,
+                pack: new_ref,
+                history: vec![old_ref],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let i = Instance {
+            id: "local:winc".into(),
+            directory: profile.clone(),
+            imported_version: "0.18.1".into(),
+            minecraft: "26.3".into(),
+            loader: "fabric".into(),
+            loader_version: "0.20.1".into(),
+            ready: true,
+            ..Default::default()
+        };
+        {
+            let lock = pack::ProfileLock::acquire(&profile).unwrap();
+            pack::apply(
+                &lock,
+                &BTreeMap::new(),
+                &[pack::PackEntry {
+                    path: "mods/a.jar".into(),
+                    sha512: channel::hash512(b"old"),
+                    size: 3,
+                    mutable: false,
+                }],
+                "0.18.1",
+                false,
+                || false,
+                |_| {
+                    Ok(BTreeMap::from([(
+                        "mods/a.jar".into(),
+                        pack::PackSource::Inline(b"old".to_vec()),
+                    )]))
+                },
+            )
+            .unwrap();
+        }
+        let source = Source::new(chan.to_string_lossy().into_owned(), cache);
+        let view = Arc::new(Mutex::new(View::default()));
+        let reval =
+            synchronize(&i, false, false, &view, &source, || false, || Ok(i.clone())).unwrap();
+        assert!(reval.is_some());
+        assert_eq!(fs::read(profile.join("mods/a.jar")).unwrap(), b"new");
+        assert!(!old_cached_archive.exists());
+        assert!(!orphan_blob.exists());
     }
 }
 #[cfg(test)]

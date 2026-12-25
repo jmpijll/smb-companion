@@ -1,12 +1,13 @@
 //! Bounded, hash-verified transport. No credentials, private APIs, or implicit redirects.
 use super::{
     channel::{self, Channel, Content, Pack, PackRef},
-    pack::PackFile,
+    pack::PackSource,
 };
+use ring::digest::{Context, SHA512};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -75,72 +76,95 @@ impl Source {
         store(&path, &bytes)?;
         Ok(pack)
     }
-    pub fn materialize(
+    /// Materialize only the requested paths into streaming pack sources.
+    /// Downloads stream directly to a `.tmp` file in `minecraft-cache` while
+    /// computing SHA-512 incrementally, never buffering large jars in RAM.
+    pub fn materialize_needed(
         &self,
         pack: &Pack,
-        baseline: &BTreeMap<String, String>,
-        profile: &Path,
-    ) -> Result<Vec<PackFile>, String> {
-        let mut result = Vec::new();
-        for (path, entry) in pack {
+        needed: &[&str],
+    ) -> Result<BTreeMap<String, PackSource>, String> {
+        let mut result = BTreeMap::new();
+        for &path in needed {
             self.remaining()?;
-            if entry.optional && !baseline.contains_key(path) && !profile.join(path).exists() {
-                continue;
-            }
-            let bytes = match &entry.content {
-                Content::Inline(b) => b.clone(),
+            let entry = pack
+                .get(path)
+                .ok_or_else(|| format!("Pack entry missing during preparation: {path}"))?;
+            let source = match &entry.content {
+                Content::Inline(b) => {
+                    if channel::hash512(b) != entry.sha512 {
+                        return Err("A staged pack file failed verification".into());
+                    }
+                    PackSource::Inline(b.clone())
+                }
                 Content::Download { urls, size } => {
                     let cached = self.cache.join(&entry.sha512);
-                    if let Ok(b) = bounded_file(&cached, *size) {
-                        if b.len() as u64 == *size && channel::hash512(&b) == entry.sha512 {
-                            result.push(PackFile {
-                                path: path.clone(),
-                                bytes: b,
-                                mutable: entry.mutable,
-                            });
-                            continue;
-                        }
-                    }
-                    let mut downloaded = None;
-                    let mut failure = String::new();
-                    for url in urls {
-                        match self.fetch(url, *size, true) {
-                            Ok(b)
-                                if b.len() as u64 == *size
-                                    && channel::hash512(&b) == entry.sha512 =>
-                            {
-                                downloaded = Some(b);
-                                break;
+                    let cache_hit =
+                        fs::metadata(&cached).is_ok_and(|m| m.is_file() && m.len() == *size);
+                    if !cache_hit {
+                        let mut downloaded = false;
+                        let mut failure = String::new();
+                        for url in urls {
+                            match self.fetch_to_cache(url, &cached, *size, &entry.sha512, true) {
+                                Ok(()) => {
+                                    downloaded = true;
+                                    break;
+                                }
+                                Err(e) => failure = e,
                             }
-                            Ok(_) => failure = "A mod download did not match its checksum".into(),
-                            Err(e) => failure = e,
+                        }
+                        if !downloaded {
+                            return Err(format!("Could not prepare {path}: {failure}"));
                         }
                     }
-                    let b =
-                        downloaded.ok_or_else(|| format!("Could not prepare {path}: {failure}"))?;
-                    store(&cached, &b)?;
-                    b
+                    PackSource::CachedFile(cached)
                 }
             };
-            if channel::hash512(&bytes) != entry.sha512 {
-                return Err("A staged pack file failed verification".into());
-            }
-            result.push(PackFile {
-                path: path.clone(),
-                bytes,
-                mutable: entry.mutable,
-            });
+            result.insert(path.to_owned(), source);
         }
         Ok(result)
     }
-    fn fetch(&self, location: &str, max: u64, mod_file: bool) -> Result<Vec<u8>, String> {
-        if !location.contains("://") {
-            if mod_file {
-                return Err("Mod downloads require HTTPS".into());
+    /// Remove unreferenced SHA-512 blobs and superseded `.mrpack` archives from
+    /// `minecraft-cache`, keeping only the active pack's blobs and archive.
+    pub fn gc(&self, active_pack: &Pack, active_archive: &PackRef) {
+        let Ok(dir) = fs::read_dir(&self.cache) else {
+            return;
+        };
+        let keep_blobs: BTreeSet<&str> = active_pack
+            .values()
+            .filter_map(|e| match &e.content {
+                Content::Download { .. } => Some(e.sha512.as_str()),
+                Content::Inline(_) => None,
+            })
+            .collect();
+        let keep_archive = format!("{}.mrpack", active_archive.sha256);
+        for item in dir.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
             }
-            self.remaining()?;
-            return bounded_file(Path::new(location), max);
+            let name = item.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let stale_blob = channel::hex(name, 128) && !keep_blobs.contains(name);
+            let stale_archive = name
+                .strip_suffix(".mrpack")
+                .is_some_and(|stem| channel::hex(stem, 64))
+                && name != keep_archive;
+            if stale_blob || stale_archive {
+                let _ = fs::remove_file(item.path());
+            }
         }
+    }
+    fn open_http(
+        &self,
+        location: &str,
+        max: u64,
+        mod_file: bool,
+    ) -> Result<ureq::Response, String> {
         let mut current = location.to_owned();
         for redirects in 0..=5 {
             validate_url(&current, mod_file)?;
@@ -188,9 +212,75 @@ impl Source {
             {
                 return Err("Download exceeds its size limit".into());
             }
-            let mut reader = response.into_reader();
-            let mut data = Vec::new();
+            return Ok(response);
+        }
+        Err("Download redirects exhausted".into())
+    }
+    fn fetch(&self, location: &str, max: u64, mod_file: bool) -> Result<Vec<u8>, String> {
+        if !location.contains("://") {
+            if mod_file {
+                return Err("Mod downloads require HTTPS".into());
+            }
+            self.remaining()?;
+            return bounded_file(Path::new(location), max);
+        }
+        let response = self.open_http(location, max, mod_file)?;
+        let cap = response
+            .header("Content-Length")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n <= max)
+            .map(|n| n.min(16 * 1024 * 1024) as usize)
+            .unwrap_or(0);
+        let mut reader = response.into_reader();
+        let mut data = Vec::with_capacity(cap);
+        let mut buffer = [0u8; 65536];
+        loop {
+            self.remaining()?;
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|_| "Download interrupted")?;
+            if n == 0 {
+                break;
+            }
+            if data.len() as u64 + n as u64 > max {
+                return Err("Download exceeds its size limit".into());
+            }
+            data.extend_from_slice(&buffer[..n]);
+        }
+        Ok(data)
+    }
+    fn fetch_to_cache(
+        &self,
+        location: &str,
+        dest: &Path,
+        expected_size: u64,
+        expected_sha512: &str,
+        mod_file: bool,
+    ) -> Result<(), String> {
+        if !location.contains("://") {
+            return Err("Mod downloads require HTTPS".into());
+        }
+        let response = self.open_http(location, expected_size, mod_file)?;
+        let parent = dest.parent().ok_or("Cache folder missing")?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let temp = dest.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut reader = response.into_reader();
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        let result = (|| {
+            let mut context = Context::new(&SHA512);
             let mut buffer = [0u8; 65536];
+            let mut total = 0u64;
             loop {
                 self.remaining()?;
                 let n = reader
@@ -199,14 +289,30 @@ impl Source {
                 if n == 0 {
                     break;
                 }
-                if data.len() as u64 + n as u64 > max {
+                total += n as u64;
+                if total > expected_size {
                     return Err("Download exceeds its size limit".into());
                 }
-                data.extend_from_slice(&buffer[..n]);
+                context.update(&buffer[..n]);
+                file.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
             }
-            return Ok(data);
+            let digest: String = context
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if total != expected_size || digest != expected_sha512 {
+                return Err("A mod download did not match its checksum".into());
+            }
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            fs::rename(&temp, dest).map_err(|e| e.to_string())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
         }
-        Err("Download redirects exhausted".into())
+        result
     }
 }
 fn validate_url(location: &str, mod_file: bool) -> Result<(), String> {
@@ -237,11 +343,12 @@ fn validate_url(location: &str, mod_file: bool) -> Result<(), String> {
 }
 fn bounded_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     let mut f = fs::File::open(path).map_err(|_| "A local channel/cache file is unavailable")?;
-    if f.metadata().map_err(|e| e.to_string())?.len() > max {
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if len > max {
         return Err("A local file exceeds its size limit".into());
     }
-    let mut b = Vec::new();
-    f.by_ref()
+    let mut b = Vec::with_capacity(len as usize);
+    Read::by_ref(&mut f)
         .take(max + 1)
         .read_to_end(&mut b)
         .map_err(|e| e.to_string())?;
@@ -328,6 +435,110 @@ mod tests {
         assert!(validate_url("https://cdn.modrinth.com/data/a.jar", true).is_ok());
         assert!(validate_url("https://cdn.modrinth.com:444/data/a.jar", true).is_err());
         assert!(validate_url("https://evil.test/mod.jar", true).is_err());
+    }
+    #[test]
+    fn streams_mod_download_directly_to_cache_and_rejects_bad_hash() {
+        let cache = std::env::temp_dir().join(format!(
+            "smb-stream-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = Source::new("unused".into(), cache.clone());
+        let body = b"streaming-mod-bytes";
+        let sha = channel::hash512(body);
+        let url = server(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        ));
+        let dest = cache.join(&sha);
+        source
+            .fetch_to_cache(&url, &dest, body.len() as u64, &sha, true)
+            .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        let bad_url =
+            server("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil");
+        let bad_sha = "f".repeat(128);
+        assert!(source
+            .fetch_to_cache(&bad_url, &cache.join(&bad_sha), 4, &bad_sha, true)
+            .is_err());
+        assert!(!cache.join(&bad_sha).exists());
+        let remaining_tmps: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(remaining_tmps.is_empty());
+        let _ = fs::remove_dir_all(&cache);
+    }
+    #[test]
+    fn cache_gc_prunes_only_unreferenced_blobs_and_superseded_archives() {
+        let cache = std::env::temp_dir().join(format!(
+            "smb-gc-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(cache.join("install")).unwrap();
+        let active_blob = "a".repeat(128);
+        let orphan_blob = "b".repeat(128);
+        let inline_sha = "c".repeat(128);
+        let active_mrpack = format!("{}.mrpack", "1".repeat(64));
+        let old_mrpack = format!("{}.mrpack", "2".repeat(64));
+        fs::write(cache.join(&active_blob), b"keep").unwrap();
+        fs::write(cache.join(&orphan_blob), b"drop").unwrap();
+        fs::write(cache.join(&inline_sha), b"drop-inline").unwrap();
+        fs::write(cache.join(&active_mrpack), b"keep-pack").unwrap();
+        fs::write(cache.join(&old_mrpack), b"drop-pack").unwrap();
+        fs::write(cache.join("install/SMB 0.18.2.mrpack"), b"keep-install").unwrap();
+        fs::write(cache.join("notes.txt"), b"keep-other").unwrap();
+        let mut pack = Pack::new();
+        pack.insert(
+            "mods/a.jar".into(),
+            channel::Entry {
+                sha512: active_blob.clone(),
+                optional: false,
+                mutable: false,
+                content: Content::Download {
+                    urls: vec!["https://cdn.modrinth.com/a.jar".into()],
+                    size: 4,
+                },
+            },
+        );
+        pack.insert(
+            "config/c.json".into(),
+            channel::Entry {
+                sha512: inline_sha.clone(),
+                optional: false,
+                mutable: true,
+                content: Content::Inline(b"x".to_vec()),
+            },
+        );
+        let active_ref = PackRef {
+            version: "0.18.2".into(),
+            min_version: "0.18.1".into(),
+            url: "packs/smb-0.18.2.mrpack".into(),
+            sha256: "1".repeat(64),
+            size: 9,
+            minecraft: "26.3".into(),
+            loader: "fabric".into(),
+            loader_version: "0.20.1".into(),
+        };
+        let source = Source::new("unused".into(), cache.clone());
+        source.gc(&pack, &active_ref);
+        assert!(cache.join(&active_blob).exists());
+        assert!(cache.join(&active_mrpack).exists());
+        assert!(cache.join("install/SMB 0.18.2.mrpack").exists());
+        assert!(cache.join("notes.txt").exists());
+        assert!(!cache.join(&orphan_blob).exists());
+        assert!(!cache.join(&inline_sha).exists());
+        assert!(!cache.join(&old_mrpack).exists());
+        let _ = fs::remove_dir_all(&cache);
     }
     /// Talks to the public feed: `cargo test live_feed -- --ignored`.
     #[test]
