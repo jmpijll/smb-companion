@@ -1,5 +1,12 @@
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, fs, path::PathBuf, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
+};
 
 pub const PAGES: &str = "/lol-perks/v1/pages";
 pub const SESSION: &str = "/lol-champ-select/v1/session";
@@ -190,20 +197,15 @@ pub fn recommended_lane(summary: Option<&Value>, assigned: &str, mode: &str) -> 
 // League ships champion metadata with the client, so names follow its installed
 // roster and locale without a second internet provider or a hardcoded ID table.
 pub fn champion_name(api: &dyn Api, champion: u64) -> String {
-    api.call(
-        "GET",
+    get_json::<RawChampionSummary>(
+        api,
         &format!("/lol-game-data/assets/v1/champions/{champion}.json"),
-        None,
     )
-    .and_then(success)
     .ok()
-    .and_then(|v| {
-        v["name"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    })
+    .flatten()
+    .and_then(|c| c.name)
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
     .unwrap_or_else(|| "Your champion".into())
 }
 
@@ -441,11 +443,36 @@ fn is_own_set(set: &Value) -> bool {
 /// Replaces this app's item set (or removes it with `None`). Every other
 /// item set, including other tools', is written back exactly as read.
 /// Returns whether anything was written.
+#[allow(dead_code)]
 pub fn apply_item_set(api: &dyn Api, set: Option<&Value>) -> Result<bool, String> {
-    let me = success(api.call("GET", "/lol-summoner/v1/current-summoner", None)?)?;
-    let id = me["summonerId"]
-        .as_u64()
-        .ok_or("League did not report your account for item sets.")?;
+    let mut summoner_id = None;
+    apply_item_set_cached(api, &mut summoner_id, set)
+}
+
+#[derive(Deserialize)]
+struct RawSummoner {
+    #[serde(rename = "summonerId")]
+    summoner_id: Option<u64>,
+}
+
+/// Same as `apply_item_set`, reusing the session's cached `summonerId`.
+pub fn apply_item_set_cached(
+    api: &dyn Api,
+    summoner_id: &mut Option<u64>,
+    set: Option<&Value>,
+) -> Result<bool, String> {
+    let id = match *summoner_id {
+        Some(id) => id,
+        None => {
+            let me = get_json::<RawSummoner>(api, "/lol-summoner/v1/current-summoner")?
+                .ok_or("League did not report your account for item sets.")?;
+            let id = me
+                .summoner_id
+                .ok_or("League did not report your account for item sets.")?;
+            *summoner_id = Some(id);
+            id
+        }
+    };
     let path = format!("{ITEM_SETS}/{id}/sets");
     let mut all = success(api.call("GET", &path, None)?)?;
     let list = all["itemSets"]
@@ -537,6 +564,27 @@ pub struct Reply {
 }
 pub trait Api {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Reply, String>;
+    /// GET raw response bytes so callers can deserialize directly without building a DOM.
+    fn get_raw(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let reply = self.call("GET", path, None)?;
+        if !(200..300).contains(&reply.status) {
+            return Ok(None);
+        }
+        serde_json::to_vec(&reply.body)
+            .map(Some)
+            .map_err(|_| "The service returned an unreadable response.".into())
+    }
+}
+fn get_json<T: DeserializeOwned>(api: &dyn Api, path: &str) -> Result<Option<T>, String> {
+    let Some(bytes) = api.get_raw(path)? else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| "The service returned an unreadable response.".into())
 }
 pub fn success(reply: Reply) -> Result<Value, String> {
     if (200..300).contains(&reply.status) {
@@ -608,31 +656,66 @@ pub fn apply_spells(api: &dyn Api, spells: &Value) -> Result<(), String> {
 #[derive(Clone)]
 pub struct Connection {
     port: u16,
-    token: String,
+    auth: String,
+    agent: ureq::Agent,
+}
+fn parse_lockfile(text: &str) -> Option<(u32, u16, String)> {
+    let p: Vec<_> = text.trim_matches(char::from(0)).trim().split(':').collect();
+    if p.len() != 5 || p[4] != "https" || p[3].is_empty() {
+        return None;
+    }
+    let pid = p[1].parse::<u32>().ok().filter(|x| *x > 0)?;
+    let port = p[2].parse::<u16>().ok().filter(|x| *x > 0)?;
+    Some((pid, port, p[3].into()))
 }
 impl Connection {
+    fn build(port: u16, token: &str) -> Self {
+        Self {
+            port,
+            auth: format!("Basic {}", base64(format!("riot:{token}").as_bytes())),
+            agent: build_local_agent(),
+        }
+    }
+    #[cfg(test)]
     pub fn from_lockfile(text: &str) -> Option<Self> {
-        let p: Vec<_> = text.trim_matches(char::from(0)).trim().split(':').collect();
-        if p.len() != 5 || p[4] != "https" || p[3].is_empty() {
+        let (_pid, port, token) = parse_lockfile(text)?;
+        Some(Self::build(port, &token))
+    }
+    fn from_live_lockfile(text: &str) -> Option<(u32, u16, Self)> {
+        let (pid, port, token) = parse_lockfile(text)?;
+        if !pid_alive(pid) {
             return None;
         }
-        let port = p[2].parse::<u16>().ok().filter(|x| *x > 0)?;
-        Some(Self {
-            port,
-            token: p[3].into(),
-        })
+        Some((pid, port, Self::build(port, &token)))
     }
 }
 impl Api for Connection {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Reply, String> {
-        http(
+        http_with(
+            &self.agent,
             "127.0.0.1",
             self.port,
             method,
             path,
-            Some(&self.token),
+            Some(&self.auth),
             body,
         )
+    }
+    fn get_raw(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let (status, bytes) = request_with(
+            &self.agent,
+            "127.0.0.1",
+            self.port,
+            "GET",
+            path,
+            Some(&self.auth),
+            None,
+            8 << 20,
+        )?;
+        if !(200..300).contains(&status) {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
     }
 }
 impl Connection {
@@ -641,12 +724,13 @@ impl Connection {
         if !path.starts_with("/lol-game-data/") {
             return Err("Only League game-data assets are requested.".into());
         }
-        match request(
+        match request_with(
+            &self.agent,
             "127.0.0.1",
             self.port,
             "GET",
             path,
-            Some(&self.token),
+            Some(&self.auth),
             None,
             2 << 20,
         )? {
@@ -669,27 +753,61 @@ pub struct GameData {
     pub perks: HashMap<u64, Asset>,
     pub styles: HashMap<u64, Asset>,
     pub spells: HashMap<u64, Asset>,
+    pub champions: HashMap<u64, String>,
 }
 
 impl GameData {
     pub fn is_empty(&self) -> bool {
-        self.perks.is_empty() && self.styles.is_empty() && self.spells.is_empty()
+        self.perks.is_empty()
+            && self.styles.is_empty()
+            && self.spells.is_empty()
+            && self.champions.is_empty()
+    }
+    pub fn champion_name(&mut self, api: &dyn Api, champion: u64) -> String {
+        if let Some(name) = self.champions.get(&champion) {
+            return name.clone();
+        }
+        let name = champion_name(api, champion);
+        if name != "Your champion" {
+            self.champions.insert(champion, name.clone());
+        }
+        name
     }
 }
 
-fn assets(list: Option<&Vec<Value>>) -> HashMap<u64, Asset> {
+#[derive(Deserialize)]
+struct RawAsset {
+    id: Option<i64>,
+    name: Option<String>,
+    #[serde(rename = "iconPath")]
+    icon_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawPerkStyles {
+    styles: Option<Vec<RawAsset>>,
+}
+
+#[derive(Deserialize)]
+struct RawChampionSummary {
+    id: Option<i64>,
+    name: Option<String>,
+}
+
+fn assets_from_raw(list: Option<Vec<RawAsset>>) -> HashMap<u64, Asset> {
     list.into_iter()
         .flatten()
         .filter_map(|v| {
-            let id = v["id"].as_u64()?;
-            let icon = v["iconPath"].as_str()?.trim();
+            let id = v.id.filter(|&x| x >= 0)? as u64;
+            let icon = v.icon_path?;
+            let icon = icon.trim();
             if icon.is_empty() {
                 return None;
             }
             Some((
                 id,
                 Asset {
-                    name: v["name"].as_str().unwrap_or("").trim().into(),
+                    name: v.name.unwrap_or_default().trim().into(),
                     icon: icon.into(),
                 },
             ))
@@ -697,17 +815,48 @@ fn assets(list: Option<&Vec<Value>>) -> HashMap<u64, Asset> {
         .collect()
 }
 
-/// Rune, rune-tree and spell metadata shipped with the installed client.
+fn champions_from_raw(list: Option<Vec<RawChampionSummary>>) -> HashMap<u64, String> {
+    list.into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let id = v.id.filter(|&x| x > 0)? as u64;
+            let name = v.name?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some((id, name.to_owned()))
+        })
+        .collect()
+}
+
+/// Rune, rune-tree, spell and champion metadata shipped with the installed client.
 pub fn game_data(api: &dyn Api) -> GameData {
-    let get = |path: &str| {
-        api.call("GET", path, None)
-            .and_then(success)
-            .unwrap_or(Value::Null)
-    };
     GameData {
-        perks: assets(get("/lol-game-data/assets/v1/perks.json").as_array()),
-        styles: assets(get("/lol-game-data/assets/v1/perkstyles.json")["styles"].as_array()),
-        spells: assets(get("/lol-game-data/assets/v1/summoner-spells.json").as_array()),
+        perks: assets_from_raw(
+            get_json::<Vec<RawAsset>>(api, "/lol-game-data/assets/v1/perks.json")
+                .ok()
+                .flatten(),
+        ),
+        styles: assets_from_raw(
+            get_json::<RawPerkStyles>(api, "/lol-game-data/assets/v1/perkstyles.json")
+                .ok()
+                .flatten()
+                .and_then(|p| p.styles),
+        ),
+        spells: assets_from_raw(
+            get_json::<Vec<RawAsset>>(api, "/lol-game-data/assets/v1/summoner-spells.json")
+                .ok()
+                .flatten(),
+        ),
+        champions: champions_from_raw(
+            get_json::<Vec<RawChampionSummary>>(
+                api,
+                "/lol-game-data/assets/v1/champion-summary.json",
+            )
+            .ok()
+            .flatten(),
+        ),
     }
 }
 
@@ -715,109 +864,263 @@ pub fn champion_icon(champion: u64) -> String {
     format!("/lol-game-data/assets/v1/champion-icons/{champion}.png")
 }
 
-pub fn remote(path: &str) -> Result<Value, String> {
-    let r = http(PROVIDER, 443, "GET", path, None, None).map_err(|_| {
-        "Cannot reach the recommendation service. Check your internet connection and retry."
-            .to_string()
-    })?;
-    if r.status != 200 {
-        return Err(format!(
-            "The recommendation service returned HTTP {}. Your setup was not guessed.",
-            r.status
-        ));
-    }
-    r.body
-        .get("data")
-        .cloned()
-        .ok_or("The recommendation service returned an unexpected response.".into())
+#[derive(Clone, Debug)]
+pub enum RemoteError {
+    Transport(String),
+    Status(String),
+    Invalid(String),
 }
-pub fn discover(custom: &str) -> Option<Connection> {
-    // The running client knows where it lives, wherever League is installed.
-    if let Some(c) = crate::system::league_client_dir()
-        .and_then(|dir| fs::read_to_string(dir.join("lockfile")).ok())
-        .and_then(|s| Connection::from_lockfile(&s))
-    {
-        return Some(c);
+impl RemoteError {
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
     }
-    let mut paths = Vec::<PathBuf>::new();
-    if !custom.trim().is_empty() {
-        paths.push(PathBuf::from(custom).join("lockfile"));
-    }
-    for drive in ['C', 'D', 'E', 'F'] {
-        paths.push(PathBuf::from(format!(
-            "{drive}:/Riot Games/League of Legends/lockfile"
-        )));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let riot = PathBuf::from(local).join("Riot Games/Riot Client/Config/lockfile");
-        if let Some(c) = fs::read_to_string(riot)
-            .ok()
-            .and_then(|s| Connection::from_lockfile(&s))
-        {
-            if let Ok(r) = c.call("GET", "/product-session/v1/sessions", None) {
-                if let Some(sessions) = r.body.as_object() {
-                    for session in sessions
-                        .values()
-                        .filter(|s| s["productId"] == "league_of_legends")
-                    {
-                        if let Some(dir) = session
-                            .pointer("/launchConfiguration/workingDirectory")
-                            .and_then(Value::as_str)
-                        {
-                            paths.insert(0, PathBuf::from(dir).join("lockfile"));
-                        }
-                    }
-                }
-            }
+    pub fn message(self) -> String {
+        match self {
+            Self::Transport(m) | Self::Status(m) | Self::Invalid(m) => m,
         }
     }
-    paths.into_iter().find_map(|p| {
-        fs::read_to_string(p)
-            .ok()
-            .and_then(|s| Connection::from_lockfile(&s))
+}
+
+pub fn remote_checked(path: &str) -> Result<Value, RemoteError> {
+    let r = http_with(remote_agent(), PROVIDER, 443, "GET", path, None, None).map_err(|_| {
+        RemoteError::Transport(
+            "Cannot reach the recommendation service. Check your internet connection and retry."
+                .to_string(),
+        )
+    })?;
+    if r.status != 200 {
+        return Err(RemoteError::Status(format!(
+            "The recommendation service returned HTTP {}. Your setup was not guessed.",
+            r.status
+        )));
+    }
+    r.body.get("data").cloned().ok_or_else(|| {
+        RemoteError::Invalid("The recommendation service returned an unexpected response.".into())
     })
 }
 
-fn agent(local: bool) -> &'static ureq::Agent {
-    use std::{sync::Arc, time::Duration};
-    static LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
+#[allow(dead_code)]
+pub fn remote(path: &str) -> Result<Value, String> {
+    remote_checked(path).map_err(RemoteError::message)
+}
+
+struct RiotNegativeCache {
+    pid: u32,
+    port: u16,
+    mtime: Option<SystemTime>,
+    checked_at: Instant,
+}
+const RIOT_NEGATIVE_TTL: Duration = Duration::from_secs(20);
+
+fn last_league_dir() -> &'static Mutex<Option<PathBuf>> {
+    static DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    DIR.get_or_init(|| Mutex::new(None))
+}
+
+fn riot_negative_cache() -> &'static Mutex<Option<RiotNegativeCache>> {
+    static CACHE: OnceLock<Mutex<Option<RiotNegativeCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            ok && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        pid > 0
+    }
+}
+
+fn fixed_drive_letters() -> Vec<char> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+        const DRIVE_FIXED: u32 = 3;
+        let mask = unsafe { GetLogicalDrives() };
+        let mut drives = Vec::new();
+        for i in 0..26u8 {
+            if mask & (1u32 << i) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i) as char;
+            let root: [u16; 4] = [letter as u16, b':' as u16, b'\\' as u16, 0];
+            if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED {
+                drives.push(letter);
+            }
+        }
+        drives
+    }
+    #[cfg(not(windows))]
+    {
+        vec!['C', 'D', 'E', 'F']
+    }
+}
+
+fn live_lockfile_in_dir(dir: &std::path::Path) -> Option<Connection> {
+    let text = fs::read_to_string(dir.join("lockfile")).ok()?;
+    let (_pid, _port, conn) = Connection::from_live_lockfile(&text)?;
+    *last_league_dir().lock().unwrap() = Some(dir.to_path_buf());
+    *riot_negative_cache().lock().unwrap() = None;
+    Some(conn)
+}
+
+pub fn discover(custom: &str) -> Option<Connection> {
+    // Fast path: custom folder, cached last-known dir, and fixed-drive defaults.
+    // PID liveness is checked before opening any loopback TCP socket.
+    if !custom.trim().is_empty() {
+        if let Some(c) = live_lockfile_in_dir(&PathBuf::from(custom)) {
+            return Some(c);
+        }
+    }
+    let cached_dir = last_league_dir().lock().unwrap().clone();
+    if let Some(dir) = cached_dir {
+        if let Some(c) = live_lockfile_in_dir(&dir) {
+            return Some(c);
+        }
+    }
+    for drive in fixed_drive_letters() {
+        let dir = PathBuf::from(format!("{drive}:/Riot Games/League of Legends"));
+        if let Some(c) = live_lockfile_in_dir(&dir) {
+            return Some(c);
+        }
+    }
+    // Fall back to scanning for the running client process.
+    if let Some(dir) = crate::system::league_client_dir() {
+        if let Some(c) = live_lockfile_in_dir(&dir) {
+            return Some(c);
+        }
+    }
+    // Last resort: ask a live Riot Client where League lives, caching negative results.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let riot = PathBuf::from(local).join("Riot Games/Riot Client/Config/lockfile");
+        let mtime = fs::metadata(&riot).ok().and_then(|m| m.modified().ok());
+        if let Some((pid, port, c)) = fs::read_to_string(&riot)
+            .ok()
+            .and_then(|s| Connection::from_live_lockfile(&s))
+        {
+            let skip = riot_negative_cache()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|entry| {
+                    entry.pid == pid
+                        && entry.port == port
+                        && entry.mtime == mtime
+                        && entry.checked_at.elapsed() < RIOT_NEGATIVE_TTL
+                });
+            if !skip {
+                let mut found = None;
+                if let Ok(r) = c.call("GET", "/product-session/v1/sessions", None) {
+                    if let Some(sessions) = r.body.as_object() {
+                        for session in sessions
+                            .values()
+                            .filter(|s| s["productId"] == "league_of_legends")
+                        {
+                            if let Some(dir) = session
+                                .pointer("/launchConfiguration/workingDirectory")
+                                .and_then(Value::as_str)
+                            {
+                                if let Some(conn) = live_lockfile_in_dir(&PathBuf::from(dir)) {
+                                    found = Some(conn);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if found.is_some() {
+                    return found;
+                }
+                *riot_negative_cache().lock().unwrap() = Some(RiotNegativeCache {
+                    pid,
+                    port,
+                    mtime,
+                    checked_at: Instant::now(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn ensure_crypto_provider() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+fn loopback_tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            ensure_crypto_provider();
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(LoopbackCertificate))
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
+
+fn build_local_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(3000))
+        .timeout(Duration::from_millis(10000))
+        .max_idle_connections(2)
+        .max_idle_connections_per_host(2)
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .user_agent(concat!("smb-lol/", env!("CARGO_PKG_VERSION")))
+        .tls_config(loopback_tls_config())
+        .build()
+}
+
+fn remote_agent() -> &'static ureq::Agent {
     static REMOTE: OnceLock<ureq::Agent> = OnceLock::new();
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let base = || {
+    REMOTE.get_or_init(|| {
+        ensure_crypto_provider();
         ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(3000))
-            .timeout(Duration::from_millis(10000))
+            .timeout_connect(Duration::from_millis(2500))
+            .timeout(Duration::from_millis(4500))
             .redirects(0)
             .user_agent(concat!("smb-lol/", env!("CARGO_PKG_VERSION")))
-    };
-    // Agents are reused so polling keeps one TLS connection alive instead of
-    // handshaking every second.
-    if local {
-        LOCAL.get_or_init(|| {
-            let config = rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(LoopbackCertificate))
-                .with_no_client_auth();
-            base()
-                .try_proxy_from_env(false)
-                .tls_config(Arc::new(config))
-                .build()
-        })
-    } else {
-        REMOTE.get_or_init(|| base().build())
-    }
+            .build()
+    })
 }
 
 /// Downloads an update feed or installer over HTTPS. The host is not pinned:
 /// what is installed is decided by the signed feed (`signing.rs`), so a
 /// renamed repository or a moved download keeps working.
 pub fn download(url: &str, limit: usize) -> Result<Vec<u8>, String> {
-    use std::{io::Read, time::Duration};
+    use std::io::Read;
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     if !url.starts_with("https://") {
         return Err("Updates are only downloaded over HTTPS.".into());
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_crypto_provider();
     let agent = AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
@@ -844,30 +1147,29 @@ pub fn download(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn request(
+#[allow(clippy::too_many_arguments)]
+fn request_with(
+    agent: &ureq::Agent,
     host: &str,
     port: u16,
     method: &str,
     path: &str,
-    token: Option<&str>,
+    auth: Option<&str>,
     body: Option<&Value>,
     limit: usize,
 ) -> Result<(u32, Vec<u8>), String> {
     use std::io::Read;
     let localhost = host == "127.0.0.1";
-    if token.is_some() && !localhost {
+    if auth.is_some() && !localhost {
         return Err("Client credentials can only be sent to the local League client.".into());
     }
     let url = format!("https://{host}:{port}{path}");
-    let mut request = agent(localhost)
+    let mut request = agent
         .request(method, &url)
         .set("Accept", "application/json")
         .set("Content-Type", "application/json");
-    if let Some(token) = token {
-        request = request.set(
-            "Authorization",
-            &format!("Basic {}", base64(format!("riot:{token}").as_bytes())),
-        );
+    if let Some(auth) = auth {
+        request = request.set("Authorization", auth);
     }
     let response = match if let Some(body) = body {
         request.send_string(&body.to_string())
@@ -893,15 +1195,16 @@ fn request(
     Ok((status, bytes))
 }
 
-fn http(
+fn http_with(
+    agent: &ureq::Agent,
     host: &str,
     port: u16,
     method: &str,
     path: &str,
-    token: Option<&str>,
+    auth: Option<&str>,
     body: Option<&Value>,
 ) -> Result<Reply, String> {
-    let (status, bytes) = request(host, port, method, path, token, body, 8 << 20)?;
+    let (status, bytes) = request_with(agent, host, port, method, path, auth, body, 8 << 20)?;
     let body = if bytes.is_empty() {
         Value::Null
     } else {
@@ -1232,12 +1535,19 @@ mod tests {
                 json!({"styles":[{"id":8000,"name":"Precision","iconPath":"/lol-game-data/assets/v1/perk-images/Styles/7201_Precision.png"}]}),
             ),
             (404, json!({})),
+            (
+                200,
+                json!([{"id":-1,"name":"None"},{"id":64,"name":"Lee Sin","extra":"ignored"}]),
+            ),
         ]);
-        let data = game_data(&api);
+        let mut data = game_data(&api);
         assert_eq!(data.perks[&8005].name, "Press the Attack");
         assert!(!data.perks.contains_key(&1));
         assert_eq!(data.styles[&8000].name, "Precision");
         assert!(data.spells.is_empty());
+        assert_eq!(data.champions[&64], "Lee Sin");
+        assert!(!data.champions.contains_key(&0));
+        assert_eq!(data.champion_name(&api, 64), "Lee Sin");
         assert_eq!(
             champion_icon(64),
             "/lol-game-data/assets/v1/champion-icons/64.png"
@@ -1449,5 +1759,50 @@ mod tests {
             json!({"GameEvents":{"evtCastAvatarSpell1":"[1]","evtCastAvatarSpell2":""}}),
         )]);
         assert_eq!(spell_keys(&api), ["1".to_string(), "F".to_string()]);
+    }
+    #[test]
+    fn dead_pid_lockfile_is_rejected_without_connecting() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        let text = format!("LeagueClient:{dead_pid}:59999:dummy-token:https");
+        assert!(Connection::from_lockfile(&text).is_some());
+        let start = Instant::now();
+        assert!(Connection::from_live_lockfile(&text).is_none());
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+    #[test]
+    fn apply_item_set_cached_reuses_summoner_id() {
+        let set_a = json!({"uid":"534d422f-2f00-4c6f-8c00-000000000001","title":"SMB // A"});
+        let set_b = json!({"uid":"534d422f-2f00-4c6f-8c00-000000000001","title":"SMB // B"});
+        let api = Fake::new(vec![
+            (200, json!({"summonerId":42})),
+            (200, json!({"itemSets":[]})),
+            (201, Value::Null),
+            (200, json!({"itemSets":[set_a.clone()]})),
+            (200, json!({"itemSets":[set_a.clone()]})),
+            (201, Value::Null),
+            (200, json!({"itemSets":[set_b.clone()]})),
+        ]);
+        let mut cached_id = None;
+        assert_eq!(
+            apply_item_set_cached(&api, &mut cached_id, Some(&set_a)),
+            Ok(true)
+        );
+        assert_eq!(cached_id, Some(42));
+        assert_eq!(
+            apply_item_set_cached(&api, &mut cached_id, Some(&set_b)),
+            Ok(true)
+        );
+        let summoner_calls = api
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(_, p, _)| p == "/lol-summoner/v1/current-summoner")
+            .count();
+        assert_eq!(summoner_calls, 1);
     }
 }

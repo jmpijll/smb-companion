@@ -329,19 +329,100 @@ fn wait_for_wake(seen: u64, timeout: Option<Duration>) -> bool {
     *guard != seen
 }
 
+const REC_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const REC_CACHE_MAX: usize = 64;
+
+type RecCacheKey = (String, u64, String, String);
+
+#[derive(Default)]
+struct RecCache {
+    entries: HashMap<RecCacheKey, (Instant, Value)>,
+    lanes: HashMap<RecCacheKey, (Instant, String)>,
+}
+
+impl RecCache {
+    fn get(&mut self, key: &RecCacheKey, now: Instant) -> Option<Value> {
+        let valid = self
+            .entries
+            .get(key)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < REC_CACHE_TTL);
+        if valid {
+            return self.entries.get(key).map(|(_, v)| v.clone());
+        }
+        self.entries.remove(key);
+        None
+    }
+    fn insert(&mut self, key: RecCacheKey, value: Value, now: Instant) {
+        self.entries
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < REC_CACHE_TTL);
+        if self.entries.len() >= REC_CACHE_MAX && !self.entries.contains_key(&key) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (now, value));
+    }
+    fn get_lane(&mut self, key: &RecCacheKey, now: Instant) -> Option<String> {
+        let valid = self
+            .lanes
+            .get(key)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < REC_CACHE_TTL);
+        if valid {
+            return self.lanes.get(key).map(|(_, l)| l.clone());
+        }
+        self.lanes.remove(key);
+        None
+    }
+    fn insert_lane(&mut self, key: RecCacheKey, lane: String, now: Instant) {
+        self.lanes
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < REC_CACHE_TTL);
+        if self.lanes.len() >= REC_CACHE_MAX && !self.lanes.contains_key(&key) {
+            if let Some(oldest) = self
+                .lanes
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                self.lanes.remove(&oldest);
+            }
+        }
+        self.lanes.insert(key, (now, lane));
+    }
+}
+
+fn opgg_backoff(failures: u32) -> Duration {
+    match failures {
+        0 => Duration::from_secs(10),
+        1 => Duration::from_secs(20),
+        2 => Duration::from_secs(40),
+        _ => Duration::from_secs(60),
+    }
+}
+
 fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
     let mut connection: Option<Connection> = None;
     let mut meta = GameData::default();
+    let mut summoner_id: Option<u64> = None;
+    let mut items_cleaned = false;
+    let mut last_items_enabled: Option<bool> = None;
+    let mut flow_cache: Option<(u64, u64, String, u64)> = None;
     let mut last_discovery = Instant::now() - Duration::from_secs(6);
     let mut discover_now = true;
     let mut active_key = String::new();
     let mut done = Done::default();
     let mut retry_at = Instant::now();
+    let mut opgg_retry_at = Instant::now();
+    let mut opgg_failures: u32 = 0;
     let mut in_select = false;
     // The spells as written, to notice the player swapping them afterwards.
     let mut applied_pair: Option<Value> = None;
-    // OP.GG's answer for the current pick (key, lane, data), reused on retries.
-    let mut cache: Option<(String, String, Value)> = None;
+    // Multi-entry OP.GG cache across champions, dodges, hover switches and D/F toggles.
+    let mut cache = RecCache::default();
     let mut logged = String::new();
     // The Flash key at the previous champion select. A key the player picked
     // in the app since then wins over what the client pre-fills this time.
@@ -359,6 +440,12 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
         }
         let pause = 'tick: {
             let mut config = settings.lock().unwrap().clone();
+            if last_items_enabled != Some(config.items) {
+                if last_items_enabled == Some(true) && !config.items {
+                    items_cleaned = false;
+                }
+                last_items_enabled = Some(config.items);
+            }
             if !config.enabled || (!config.runes && !config.spells) {
                 update_status(&status, |s| {
                     if s.phase != Phase::Paused {
@@ -401,6 +488,12 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                 _ => {
                     connection = None;
                     meta = GameData::default();
+                    summoner_id = None;
+                    items_cleaned = false;
+                    last_items_enabled = None;
+                    flow_cache = None;
+                    opgg_failures = 0;
+                    opgg_retry_at = Instant::now();
                     last_discovery = Instant::now();
                     discover_now = false;
                     system::log("The League client closed.");
@@ -442,6 +535,9 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
             if phase != "ChampSelect" {
                 active_key.clear();
                 in_select = false;
+                flow_cache = None;
+                opgg_failures = 0;
+                opgg_retry_at = Instant::now();
                 let in_game = matches!(phase, "InProgress" | "Reconnect" | "GameStart");
                 update_status(&status, |s| {
                     s.busy = false;
@@ -485,12 +581,22 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                     }
                 }
                 flash_before = Some(config.flash.clone());
-                // Item sets switched off: take back the one this app made earlier.
-                if !config.items {
-                    match client::apply_item_set(api, None) {
-                        Ok(true) => system::log("Removed the companion's item set."),
-                        Ok(false) => {}
-                        Err(e) => system::log(&format!("Item set not removed: {e}")),
+            }
+            // Item sets switched off: remove the companion's set once per League session
+            // (or when items transitions true -> false).
+            if !config.items && !items_cleaned {
+                match client::apply_item_set_cached(api, &mut summoner_id, None) {
+                    Ok(true) => {
+                        items_cleaned = true;
+                        system::log("Removed the companion's item set.");
+                    }
+                    Ok(false) => {
+                        items_cleaned = true;
+                    }
+                    Err(e) => {
+                        // Don't retry every 900 ms in the same lobby if LCU rejects it.
+                        items_cleaned = true;
+                        system::log(&format!("Item set not removed: {e}"));
                     }
                 }
             }
@@ -504,57 +610,68 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                     break 'tick Some(Duration::from_millis(900));
                 }
             };
-            let flow = match api
-                .call("GET", "/lol-gameflow/v1/session", None)
-                .and_then(client::success)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    status.lock().unwrap().error = e;
-                    break 'tick Some(Duration::from_millis(900));
+            let game_id = session["gameId"].as_u64().unwrap_or(0);
+            let (queue, map, map_id) = match &flow_cache {
+                Some((gid, q, m, mid)) if *gid == game_id && *q > 0 => (*q, m.clone(), *mid),
+                _ => {
+                    let flow = match api
+                        .call("GET", "/lol-gameflow/v1/session", None)
+                        .and_then(client::success)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            status.lock().unwrap().error = e;
+                            break 'tick Some(Duration::from_millis(900));
+                        }
+                    };
+                    let q = flow
+                        .pointer("/gameData/queue/id")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let m = client::game_mode(&flow).to_owned();
+                    let mid = flow.pointer("/map/id").and_then(Value::as_u64).unwrap_or(0);
+                    if q > 0 {
+                        flow_cache = Some((game_id, q, m.clone(), mid));
+                    }
+                    (q, m, mid)
                 }
             };
-            let queue = flow
-                .pointer("/gameData/queue/id")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let map = map.as_str();
             if queue == 0 {
                 status.lock().unwrap().error =
                     "Waiting for League to identify the game mode.".into();
                 break 'tick Some(Duration::from_millis(900));
             }
             if client::is_tft(queue) {
-                let mut s = status.lock().unwrap();
-                s.title = "TFT".into();
-                s.detail = "No runes in TFT. We'll sit this one out.".into();
+                update_status(&status, |s| {
+                    s.title = "TFT".into();
+                    s.detail = "No runes in TFT. We'll sit this one out.".into();
+                });
                 break 'tick Some(Duration::from_millis(900));
             }
-            let map = client::game_mode(&flow);
-            let map_id = flow.pointer("/map/id").and_then(Value::as_u64).unwrap_or(0);
             let Some((champion, mut lane)) = client::selection_for_queue(&session, queue) else {
-                let mut s = status.lock().unwrap();
-                s.busy = false;
-                s.title = "Pick your champion".into();
-                s.detail = "Your setup follows your pick.".into();
-                s.activity = "Champion select".into();
+                update_status(&status, |s| {
+                    s.busy = false;
+                    s.title = "Pick your champion".into();
+                    s.detail = "Your setup follows your pick.".into();
+                    s.activity = "Champion select".into();
+                });
                 break 'tick Some(Duration::from_millis(900));
             };
             let assigned_lane = lane.clone();
             let (mode, tier, default_lane) = client::mode(queue, map);
-            let key = format!(
-                "{}:{champion}:{lane}:{queue}:{}",
-                session["gameId"], config.revision
-            );
+            let key = format!("{game_id}:{champion}:{lane}:{queue}:{}", config.revision);
             if key != active_key {
                 active_key = key;
                 done = Done::default();
                 applied_pair = None;
                 retry_at = Instant::now();
-                let mut s = status.lock().unwrap();
-                s.error.clear();
-                s.rune = "Waiting to apply".into();
-                s.spell = "Waiting to apply".into();
-                s.setup = None;
+                update_status(&status, |s| {
+                    s.error.clear();
+                    s.rune = "Waiting to apply".into();
+                    s.spell = "Waiting to apply".into();
+                    s.setup = None;
+                });
             }
             if done.all(&config) {
                 watch_swap(api, &settings, &mut config, &status, &mut applied_pair);
@@ -565,9 +682,8 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
             if Instant::now() < retry_at {
                 break 'tick Some(Duration::from_millis(900));
             }
-            retry_at = Instant::now() + Duration::from_secs(10);
             let provider_champion = client::recommendation_champion(champion, queue, map);
-            let champion_name = client::champion_name(api, provider_champion);
+            let champion_name = meta.champion_name(api, provider_champion);
             let mut setup = status
                 .lock()
                 .unwrap()
@@ -580,7 +696,6 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                     mode: mode_label(mode).into(),
                     ..Default::default()
                 });
-            fetch_icons(api, &icons, &[&setup.champion_icon]);
             // Only runes and spells show as work in progress; an item set that is
             // still waiting for OP.GG retries quietly.
             if !done.settled(&config) {
@@ -598,7 +713,6 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                 && !done.spells
                 && client::is_jade(queue, map)
                 && *settings.lock().unwrap() == config
-                && still_selected(api, champion, &assigned_lane, queue)
             {
                 let pair = client::jade_spells(&assigned_lane, &config.flash);
                 match client::apply_spells(api, &pair) {
@@ -610,10 +724,12 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                         status.lock().unwrap().spell = "Applied and confirmed".into();
                     }
                     Err(e) => {
-                        let mut s = status.lock().unwrap();
-                        s.busy = false;
-                        s.spell = "Could not apply".into();
-                        s.error = e;
+                        retry_at = Instant::now() + Duration::from_secs(10);
+                        update_status(&status, |s| {
+                            s.busy = false;
+                            s.spell = "Could not apply".into();
+                            s.error = e;
+                        });
                         break 'tick Some(Duration::from_millis(900));
                     }
                 }
@@ -621,33 +737,116 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
             if !default_lane.is_empty() {
                 lane = default_lane.into();
             }
-            let data = match &cache {
-                Some((k, l, d)) if *k == active_key => {
-                    lane = l.clone();
-                    Ok(d.clone())
-                }
-                _ => {
-                    if lane.is_empty() || mode == "classic" {
-                        let summary = client::remote(&format!(
+            let now = Instant::now();
+            let mut made_remote_call = false;
+            let mut fetched_opgg_err = false;
+            let lane_key = (
+                mode.to_owned(),
+                provider_champion,
+                assigned_lane.clone(),
+                tier.to_owned(),
+            );
+            let data = if lane.is_empty() || mode == "classic" {
+                let cached_lane = cache.get_lane(&lane_key, now);
+                let cached_data = cached_lane.as_ref().and_then(|l| {
+                    let rec_key = (
+                        mode.to_owned(),
+                        provider_champion,
+                        l.clone(),
+                        tier.to_owned(),
+                    );
+                    cache.get(&rec_key, now).map(|d| (l.clone(), d))
+                });
+                if let Some((l, d)) = cached_data {
+                    lane = l;
+                    Ok(d)
+                } else if now < opgg_retry_at {
+                    Err("OP.GG is temporarily unavailable; using League's recommendations.".into())
+                } else {
+                    made_remote_call = true;
+                    let summary = if let Some(l) = cached_lane {
+                        lane = l;
+                        None
+                    } else {
+                        Some(client::remote_checked(&format!(
                             "/api/GLOBAL/champions/{mode}/{provider_champion}/summaries?tier={tier}&version="
-                        ));
-                        // Without a usable summary, recommendations start from top lane.
-                        lane = client::recommended_lane(summary.ok().as_ref(), &lane, mode);
+                        )))
+                    };
+                    match summary {
+                        Some(Err(e)) if e.is_transport() => {
+                            fetched_opgg_err = true;
+                            Err(e.message())
+                        }
+                        other => {
+                            if let Some(res) = other {
+                                let ok_summary = res.ok();
+                                let has_summary = ok_summary.is_some();
+                                lane = client::recommended_lane(ok_summary.as_ref(), &lane, mode);
+                                if has_summary {
+                                    cache.insert_lane(lane_key.clone(), lane.clone(), now);
+                                }
+                            }
+                            let path =
+                                client::recommendation_path(mode, provider_champion, &lane, tier);
+                            match client::remote_checked(&path) {
+                                Ok(d) => {
+                                    let rec_key = (
+                                        mode.to_owned(),
+                                        provider_champion,
+                                        lane.clone(),
+                                        tier.to_owned(),
+                                    );
+                                    cache.insert(rec_key, d.clone(), now);
+                                    Ok(d)
+                                }
+                                Err(e) => {
+                                    fetched_opgg_err = true;
+                                    Err(e.message())
+                                }
+                            }
+                        }
                     }
+                }
+            } else {
+                let rec_key = (
+                    mode.to_owned(),
+                    provider_champion,
+                    lane.clone(),
+                    tier.to_owned(),
+                );
+                if let Some(d) = cache.get(&rec_key, now) {
+                    Ok(d)
+                } else if now < opgg_retry_at {
+                    Err("OP.GG is temporarily unavailable; using League's recommendations.".into())
+                } else {
+                    made_remote_call = true;
                     let path = client::recommendation_path(mode, provider_champion, &lane, tier);
-                    let data = client::remote(&path);
-                    if let Ok(d) = &data {
-                        cache = Some((active_key.clone(), lane.clone(), d.clone()));
+                    match client::remote_checked(&path) {
+                        Ok(d) => {
+                            cache.insert(rec_key, d.clone(), now);
+                            Ok(d)
+                        }
+                        Err(e) => {
+                            fetched_opgg_err = true;
+                            Err(e.message())
+                        }
                     }
-                    data
                 }
             };
+            if data.is_ok() && made_remote_call {
+                opgg_failures = 0;
+                opgg_retry_at = Instant::now();
+            } else if fetched_opgg_err {
+                let backoff = opgg_backoff(opgg_failures);
+                opgg_failures = opgg_failures.saturating_add(1);
+                opgg_retry_at = Instant::now() + backoff;
+            }
             if let Err(e) = &data {
                 log_once(&mut logged, format!("OP.GG: {e}"));
             }
             // A network response can arrive after the player changed champion or left select.
             if *settings.lock().unwrap() != config
-                || !still_selected(api, champion, &assigned_lane, queue)
+                || (made_remote_call && !still_selected(api, champion, &assigned_lane, queue))
             {
                 active_key.clear();
                 break 'tick Some(Duration::from_millis(900));
@@ -715,11 +914,7 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                     }
                 }
             }
-            if config.spells
-                && !done.spells
-                && *settings.lock().unwrap() == config
-                && still_selected(api, champion, &assigned_lane, queue)
-            {
+            if config.spells && !done.spells && *settings.lock().unwrap() == config {
                 let pair = match data
                     .as_ref()
                     .ok()
@@ -761,16 +956,26 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                     };
                     match client::item_set(d, champion, &label, map_id) {
                         None => done.items = true, // no build data for this pick
-                        Some(set) => match client::apply_item_set(api, Some(&set)) {
-                            Ok(_) => {
-                                done.items = true;
-                                setup.items_applied = true;
+                        Some(set) => {
+                            match client::apply_item_set_cached(api, &mut summoner_id, Some(&set)) {
+                                Ok(_) => {
+                                    done.items = true;
+                                    setup.items_applied = true;
+                                }
+                                Err(e) => errors.push(e),
                             }
-                            Err(e) => errors.push(e),
-                        },
+                        }
                     }
                 }
             }
+            // Schedule retries using OP.GG backoff when waiting on OP.GG, else 10s.
+            retry_at = if data.is_err() && done.settled(&config) && config.items && !done.items {
+                opgg_retry_at
+            } else if !errors.is_empty() {
+                Instant::now() + Duration::from_secs(10)
+            } else {
+                opgg_retry_at
+            };
             fetch_icons(api, &icons, &setup_icons(&setup));
             update_status(&status, |s| {
                 s.busy = false;
@@ -1029,5 +1234,41 @@ mod tests {
         wake();
         handle.join().unwrap();
         assert!(stop_at.elapsed() < Duration::from_millis(500));
+    }
+    #[test]
+    fn rec_cache_bounds_entries_and_honors_ttl() {
+        let mut cache = RecCache::default();
+        let base = Instant::now();
+        for i in 0..(REC_CACHE_MAX as u64 + 5) {
+            let key = ("ranked".into(), i, "mid".into(), "emerald_plus".into());
+            cache.insert(key, json!({"id": i}), base + Duration::from_secs(i));
+        }
+        assert_eq!(cache.entries.len(), REC_CACHE_MAX);
+        assert!(cache
+            .get(
+                &("ranked".into(), 0, "mid".into(), "emerald_plus".into()),
+                base + Duration::from_secs(100)
+            )
+            .is_none());
+        let newest = (
+            "ranked".into(),
+            REC_CACHE_MAX as u64 + 4,
+            "mid".into(),
+            "emerald_plus".into(),
+        );
+        assert!(cache
+            .get(&newest, base + Duration::from_secs(100))
+            .is_some());
+        assert!(cache
+            .get(&newest, base + REC_CACHE_TTL + Duration::from_secs(100))
+            .is_none());
+    }
+    #[test]
+    fn opgg_backoff_progresses_and_caps_at_60s() {
+        assert_eq!(opgg_backoff(0), Duration::from_secs(10));
+        assert_eq!(opgg_backoff(1), Duration::from_secs(20));
+        assert_eq!(opgg_backoff(2), Duration::from_secs(40));
+        assert_eq!(opgg_backoff(3), Duration::from_secs(60));
+        assert_eq!(opgg_backoff(10), Duration::from_secs(60));
     }
 }
