@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -269,14 +269,55 @@ pub fn start(settings: SharedSettings, status: SharedStatus, icons: Icons) {
     });
 }
 
+fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
+    static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+    WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+fn wake_seq() -> u64 {
+    *wake_signal().0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wakes the background worker immediately (settings change, Retry, or stop).
+pub fn wake() {
+    let (lock, cv) = wake_signal();
+    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    cv.notify_all();
+}
+
+/// Waits until `timeout` elapses (or indefinitely when `None`) or `wake()` is
+/// called after `seen`. Returns `true` when woken early.
+fn wait_for_wake(seen: u64, timeout: Option<Duration>) -> bool {
+    if timeout == Some(Duration::ZERO) {
+        return wake_seq() != seen;
+    }
+    let (lock, cv) = wake_signal();
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard != seen {
+        return true;
+    }
+    let guard = match timeout {
+        Some(dur) => {
+            cv.wait_timeout_while(guard, dur, |s| *s == seen)
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        }
+        None => cv
+            .wait_while(guard, |s| *s == seen)
+            .unwrap_or_else(|e| e.into_inner()),
+    };
+    *guard != seen
+}
+
 fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
     let mut connection: Option<Connection> = None;
     let mut meta = GameData::default();
     let mut last_discovery = Instant::now() - Duration::from_secs(6);
+    let mut discover_now = true;
     let mut active_key = String::new();
     let mut done = Done::default();
     let mut retry_at = Instant::now();
-    let mut pause = Duration::from_millis(900);
     let mut in_select = false;
     // The spells as written, to notice the player swapping them afterwards.
     let mut applied_pair: Option<Value> = None;
@@ -293,405 +334,442 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
         }
     };
     loop {
-        thread::sleep(pause);
-        pause = Duration::from_millis(900);
+        let seen_wake = wake_seq();
         if status.lock().unwrap().stop {
             break;
         }
-        let mut config = settings.lock().unwrap().clone();
-        if !config.enabled || (!config.runes && !config.spells) {
-            let mut s = status.lock().unwrap();
-            s.phase = Phase::Paused;
-            s.busy = false;
-            s.title = "Paused".into();
-            s.detail = "Your League setup stays exactly as it is.".into();
-            s.activity = "Resume whenever you're ready".into();
-            continue;
-        }
-        if connection.is_none() && last_discovery.elapsed() > Duration::from_secs(5) {
-            connection = client::discover(&config.folder);
-            last_discovery = Instant::now();
-            if connection.is_some() {
-                system::log("Found the League client.");
-            }
-        }
-        let Some(api) = connection.as_ref() else {
-            let mut s = status.lock().unwrap();
-            s.phase = Phase::Offline;
-            s.gameflow.clear();
-            s.busy = false;
-            s.title = "Waiting for League".into();
-            s.detail = "Open the client. We'll take it from here.".into();
-            s.activity = "Standing by".into();
-            active_key.clear();
-            in_select = false;
-            continue;
-        };
-        let phase = match api.call("GET", "/lol-gameflow/v1/gameflow-phase", None) {
-            Ok(r) if r.status == 200 => r.body.as_str().unwrap_or("").to_owned(),
-            _ => {
-                connection = None;
-                meta = GameData::default();
-                system::log("The League client closed.");
+        let pause = 'tick: {
+            let mut config = settings.lock().unwrap().clone();
+            if !config.enabled || (!config.runes && !config.spells) {
                 let mut s = status.lock().unwrap();
-                s.phase = Phase::Offline;
-                s.gameflow.clear();
-                s.error.clear();
-                continue;
-            }
-        };
-        if meta.is_empty() {
-            meta = client::game_data(api);
-            let keys = client::spell_keys(api);
-            if let Some(flash) = meta.spells.get(&FLASH).cloned() {
-                fetch_icons(api, &icons, &[&flash.icon]);
-                status.lock().unwrap().flash_icon = Some(flash);
-            }
-            status.lock().unwrap().keys = keys;
-        }
-        status.lock().unwrap().gameflow = phase.clone();
-        if phase != "ChampSelect" {
-            active_key.clear();
-            in_select = false;
-            let in_game = matches!(phase.as_str(), "InProgress" | "Reconnect" | "GameStart");
-            let mut s = status.lock().unwrap();
-            s.busy = false;
-            s.error.clear();
-            if in_game {
-                // Poll gently while the game runs; nothing to do until it ends.
-                pause = Duration::from_secs(4);
-                s.phase = Phase::InGame;
-                s.title = "In game".into();
-                s.detail = "Keeping a low profile until you're back.".into();
-                s.activity = "Running quietly in the tray".into();
-            } else {
-                s.phase = Phase::Idle;
-                s.title = "Standing by".into();
-                s.detail = "Runes and spells land the moment you pick.".into();
-                s.activity = "League connected".into();
-            }
-            continue;
-        }
-        status.lock().unwrap().phase = Phase::ChampSelect;
-        if !in_select {
-            in_select = true;
-            system::log("Champion select started.");
-            // The client pre-fills the spells as the player left them last
-            // game, before anything is written: that is where Flash belongs.
-            let chosen_in_app = flash_before.as_ref().is_some_and(|k| *k != config.flash);
-            if config.spells && !chosen_in_app {
-                if let Some(key) = api
-                    .call("GET", client::SPELLS, None)
-                    .and_then(client::success)
-                    .ok()
-                    .as_ref()
-                    .and_then(flash_key)
-                {
-                    learn_flash(&settings, &mut config, key, "where you left it last game");
-                }
-            }
-            flash_before = Some(config.flash.clone());
-            // Item sets switched off: take back the one this app made earlier.
-            if !config.items {
-                match client::apply_item_set(api, None) {
-                    Ok(true) => system::log("Removed the companion's item set."),
-                    Ok(false) => {}
-                    Err(e) => system::log(&format!("Item set not removed: {e}")),
-                }
-            }
-        }
-        let session = match api
-            .call("GET", client::SESSION, None)
-            .and_then(client::success)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                status.lock().unwrap().error = e;
-                continue;
-            }
-        };
-        let flow = match api
-            .call("GET", "/lol-gameflow/v1/session", None)
-            .and_then(client::success)
-        {
-            Ok(v) => v,
-            Err(e) => {
-                status.lock().unwrap().error = e;
-                continue;
-            }
-        };
-        let queue = flow
-            .pointer("/gameData/queue/id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if queue == 0 {
-            status.lock().unwrap().error = "Waiting for League to identify the game mode.".into();
-            continue;
-        }
-        if client::is_tft(queue) {
-            let mut s = status.lock().unwrap();
-            s.title = "TFT".into();
-            s.detail = "No runes in TFT. We'll sit this one out.".into();
-            continue;
-        }
-        let map = client::game_mode(&flow);
-        let map_id = flow.pointer("/map/id").and_then(Value::as_u64).unwrap_or(0);
-        let Some((champion, mut lane)) = client::selection_for_queue(&session, queue) else {
-            let mut s = status.lock().unwrap();
-            s.busy = false;
-            s.title = "Pick your champion".into();
-            s.detail = "Your setup follows your pick.".into();
-            s.activity = "Champion select".into();
-            continue;
-        };
-        let assigned_lane = lane.clone();
-        let (mode, tier, default_lane) = client::mode(queue, map);
-        let key = format!(
-            "{}:{champion}:{lane}:{queue}:{}",
-            session["gameId"], config.revision
-        );
-        if key != active_key {
-            active_key = key;
-            done = Done::default();
-            applied_pair = None;
-            retry_at = Instant::now();
-            let mut s = status.lock().unwrap();
-            s.error.clear();
-            s.rune = "Waiting to apply".into();
-            s.spell = "Waiting to apply".into();
-            s.setup = None;
-        }
-        if done.all(&config) {
-            watch_swap(api, &settings, &mut config, &status, &mut applied_pair);
-            // Applied (and possibly moved by the player): the key in use now.
-            flash_before = Some(config.flash.clone());
-            continue;
-        }
-        if Instant::now() < retry_at {
-            continue;
-        }
-        retry_at = Instant::now() + Duration::from_secs(10);
-        let provider_champion = client::recommendation_champion(champion, queue, map);
-        let champion_name = client::champion_name(api, provider_champion);
-        let mut setup = status
-            .lock()
-            .unwrap()
-            .setup
-            .clone()
-            .unwrap_or_else(|| Setup {
-                champion: champion_name.clone(),
-                champion_icon: client::champion_icon(provider_champion),
-                lane: assigned_lane.clone(),
-                mode: mode_label(mode).into(),
-                ..Default::default()
-            });
-        fetch_icons(api, &icons, &[&setup.champion_icon]);
-        // Only runes and spells show as work in progress; an item set that is
-        // still waiting for OP.GG retries quietly.
-        if !done.settled(&config) {
-            let mut s = status.lock().unwrap();
-            s.busy = true;
-            s.title = "Sorting your setup".into();
-            s.detail = client::champion_label(&champion_name, &lane);
-            s.activity = "Fetching the recommended runes and spells".into();
-            s.setup = Some(setup.clone());
-        }
-        // Swiftplay has its own Flash/Smite/Heal IDs and skips provider spells,
-        // so they are applied even when recommendations cannot be fetched.
-        if config.spells
-            && !done.spells
-            && client::is_jade(queue, map)
-            && *settings.lock().unwrap() == config
-            && still_selected(api, champion, &assigned_lane, queue)
-        {
-            let pair = client::jade_spells(&assigned_lane, &config.flash);
-            match client::apply_spells(api, &pair) {
-                Ok(()) => {
-                    done.spells = true;
-                    setup.spells = spell_assets(&meta, &pair);
-                    setup.spells_applied = true;
-                    applied_pair = Some(pair);
-                    status.lock().unwrap().spell = "Applied and confirmed".into();
-                }
-                Err(e) => {
-                    let mut s = status.lock().unwrap();
+                if s.phase != Phase::Paused {
+                    s.phase = Phase::Paused;
                     s.busy = false;
-                    s.spell = "Could not apply".into();
-                    s.error = e;
-                    continue;
+                    s.title = "Paused".into();
+                    s.detail = "Your League setup stays exactly as it is.".into();
+                    s.activity = "Resume whenever you're ready".into();
                 }
+                break 'tick None;
             }
-        }
-        if !default_lane.is_empty() {
-            lane = default_lane.into();
-        }
-        let data = match &cache {
-            Some((k, l, d)) if *k == active_key => {
-                lane = l.clone();
-                Ok(d.clone())
-            }
-            _ => {
-                if lane.is_empty() || mode == "classic" {
-                    let summary = client::remote(&format!(
-                        "/api/GLOBAL/champions/{mode}/{provider_champion}/summaries?tier={tier}&version="
-                    ));
-                    // Without a usable summary, recommendations start from top lane.
-                    lane = client::recommended_lane(summary.ok().as_ref(), &lane, mode);
-                }
-                let path = client::recommendation_path(mode, provider_champion, &lane, tier);
-                let data = client::remote(&path);
-                if let Ok(d) = &data {
-                    cache = Some((active_key.clone(), lane.clone(), d.clone()));
-                }
-                data
-            }
-        };
-        if let Err(e) = &data {
-            log_once(&mut logged, format!("OP.GG: {e}"));
-        }
-        // A network response can arrive after the player changed champion or left select.
-        if *settings.lock().unwrap() != config
-            || !still_selected(api, champion, &assigned_lane, queue)
-        {
-            active_key.clear();
-            continue;
-        }
-        // League's own recommendation, fetched only if OP.GG cannot help.
-        let league = OnceCell::new();
-        let league = || {
-            league
-                .get_or_init(|| {
-                    client::league_recommendation(api, provider_champion, &assigned_lane, map_id)
-                })
-                .as_ref()
-        };
-        // With no assigned role, League's default position names the page.
-        let league_lane = |rec: &Value| {
-            if assigned_lane.is_empty() && mode_label(mode).is_empty() {
-                client::position_lane(rec["position"].as_str().unwrap_or("")).to_owned()
-            } else {
-                lane.clone()
-            }
-        };
-        if mode_label(mode).is_empty() {
-            setup.lane = lane.clone();
-        }
-        let mut errors = Vec::new();
-        if config.runes && !done.runes {
-            let page = match data
-                .as_ref()
-                .map_err(String::clone)
-                .and_then(|d| client::rune_page(d, &champion_name, &lane))
+            if connection.is_none()
+                && (discover_now || last_discovery.elapsed() >= Duration::from_millis(4900))
             {
-                Ok(page) => Ok(page),
-                Err(e) => match league().and_then(|r| {
-                    let l = league_lane(r);
-                    client::league_rune_page(r, &champion_name, &l).map(|p| (p, l))
-                }) {
-                    Some((page, l)) => {
-                        setup.from_league = true;
-                        if mode_label(mode).is_empty() {
-                            setup.lane = l;
-                        }
-                        Ok(page)
+                connection = client::discover(&config.folder);
+                last_discovery = Instant::now();
+                discover_now = false;
+                if connection.is_some() {
+                    system::log("Found the League client.");
+                }
+            }
+            let Some(api) = connection.as_ref() else {
+                let mut s = status.lock().unwrap();
+                if s.phase != Phase::Offline {
+                    s.phase = Phase::Offline;
+                    s.gameflow.clear();
+                    s.busy = false;
+                    s.title = "Waiting for League".into();
+                    s.detail = "Open the client. We'll take it from here.".into();
+                    s.activity = "Standing by".into();
+                }
+                active_key.clear();
+                in_select = false;
+                break 'tick Some(Duration::from_secs(5));
+            };
+            let phase_reply = match api.call("GET", "/lol-gameflow/v1/gameflow-phase", None) {
+                Ok(r) if r.status == 200 => r,
+                _ => {
+                    connection = None;
+                    meta = GameData::default();
+                    last_discovery = Instant::now();
+                    discover_now = false;
+                    system::log("The League client closed.");
+                    let mut s = status.lock().unwrap();
+                    if s.phase != Phase::Offline {
+                        s.phase = Phase::Offline;
+                        s.title = "Waiting for League".into();
+                        s.detail = "Open the client. We'll take it from here.".into();
+                        s.activity = "Standing by".into();
                     }
-                    None => Err(e),
-                },
-            };
-            match page.and_then(|p| {
-                client::apply_runes(api, &p)?;
-                Ok(p)
-            }) {
-                Ok(page) => {
-                    done.runes = true;
-                    rune_assets(&mut setup, &meta, &page);
-                    setup.runes_applied = true;
-                    status.lock().unwrap().rune = "Applied and confirmed".into();
+                    s.gameflow.clear();
+                    s.error.clear();
+                    s.busy = false;
+                    break 'tick Some(Duration::from_secs(5));
                 }
-                Err(e) => {
-                    status.lock().unwrap().rune = "Could not apply".into();
-                    errors.push(e);
+            };
+            let phase = phase_reply.body.as_str().unwrap_or("");
+            if meta.is_empty() {
+                meta = client::game_data(api);
+                let keys = client::spell_keys(api);
+                if let Some(flash) = meta.spells.get(&FLASH).cloned() {
+                    fetch_icons(api, &icons, &[&flash.icon]);
+                    status.lock().unwrap().flash_icon = Some(flash);
+                }
+                status.lock().unwrap().keys = keys;
+            }
+            {
+                let mut s = status.lock().unwrap();
+                if s.gameflow != phase {
+                    s.gameflow.clear();
+                    s.gameflow.push_str(phase);
                 }
             }
-        }
-        if config.spells
-            && !done.spells
-            && *settings.lock().unwrap() == config
-            && still_selected(api, champion, &assigned_lane, queue)
-        {
-            let pair = match data
-                .as_ref()
-                .ok()
-                .and_then(|d| client::recommended_spells(d, queue, map, &config.flash))
+            if phase != "ChampSelect" {
+                active_key.clear();
+                in_select = false;
+                let in_game = matches!(phase, "InProgress" | "Reconnect" | "GameStart");
+                let mut s = status.lock().unwrap();
+                s.busy = false;
+                s.error.clear();
+                if in_game {
+                    if s.phase != Phase::InGame {
+                        s.phase = Phase::InGame;
+                        s.title = "In game".into();
+                        s.detail = "Keeping a low profile until you're back.".into();
+                        s.activity = "Running quietly in the tray".into();
+                    }
+                    // Poll gently while the game runs; nothing to do until it ends.
+                    break 'tick Some(Duration::from_secs(4));
+                } else {
+                    if s.phase != Phase::Idle {
+                        s.phase = Phase::Idle;
+                        s.title = "Standing by".into();
+                        s.detail = "Runes and spells land the moment you pick.".into();
+                        s.activity = "League connected".into();
+                    }
+                    break 'tick Some(Duration::from_millis(900));
+                }
+            }
+            status.lock().unwrap().phase = Phase::ChampSelect;
+            if !in_select {
+                in_select = true;
+                system::log("Champion select started.");
+                // The client pre-fills the spells as the player left them last
+                // game, before anything is written: that is where Flash belongs.
+                let chosen_in_app = flash_before.as_ref().is_some_and(|k| *k != config.flash);
+                if config.spells && !chosen_in_app {
+                    if let Some(key) = api
+                        .call("GET", client::SPELLS, None)
+                        .and_then(client::success)
+                        .ok()
+                        .as_ref()
+                        .and_then(flash_key)
+                    {
+                        learn_flash(&settings, &mut config, key, "where you left it last game");
+                    }
+                }
+                flash_before = Some(config.flash.clone());
+                // Item sets switched off: take back the one this app made earlier.
+                if !config.items {
+                    match client::apply_item_set(api, None) {
+                        Ok(true) => system::log("Removed the companion's item set."),
+                        Ok(false) => {}
+                        Err(e) => system::log(&format!("Item set not removed: {e}")),
+                    }
+                }
+            }
+            let session = match api
+                .call("GET", client::SESSION, None)
+                .and_then(client::success)
             {
-                Some(pair) => Some(pair),
-                None => {
-                    let pair = league().and_then(|r| client::league_spells(r, &config.flash));
-                    setup.from_league |= pair.is_some();
-                    pair
+                Ok(s) => s,
+                Err(e) => {
+                    status.lock().unwrap().error = e;
+                    break 'tick Some(Duration::from_millis(900));
                 }
             };
-            match pair
-                .ok_or_else(|| "No complete spell recommendation is available.".to_string())
-                .and_then(|p| {
-                    client::apply_spells(api, &p)?;
+            let flow = match api
+                .call("GET", "/lol-gameflow/v1/session", None)
+                .and_then(client::success)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    status.lock().unwrap().error = e;
+                    break 'tick Some(Duration::from_millis(900));
+                }
+            };
+            let queue = flow
+                .pointer("/gameData/queue/id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if queue == 0 {
+                status.lock().unwrap().error =
+                    "Waiting for League to identify the game mode.".into();
+                break 'tick Some(Duration::from_millis(900));
+            }
+            if client::is_tft(queue) {
+                let mut s = status.lock().unwrap();
+                s.title = "TFT".into();
+                s.detail = "No runes in TFT. We'll sit this one out.".into();
+                break 'tick Some(Duration::from_millis(900));
+            }
+            let map = client::game_mode(&flow);
+            let map_id = flow.pointer("/map/id").and_then(Value::as_u64).unwrap_or(0);
+            let Some((champion, mut lane)) = client::selection_for_queue(&session, queue) else {
+                let mut s = status.lock().unwrap();
+                s.busy = false;
+                s.title = "Pick your champion".into();
+                s.detail = "Your setup follows your pick.".into();
+                s.activity = "Champion select".into();
+                break 'tick Some(Duration::from_millis(900));
+            };
+            let assigned_lane = lane.clone();
+            let (mode, tier, default_lane) = client::mode(queue, map);
+            let key = format!(
+                "{}:{champion}:{lane}:{queue}:{}",
+                session["gameId"], config.revision
+            );
+            if key != active_key {
+                active_key = key;
+                done = Done::default();
+                applied_pair = None;
+                retry_at = Instant::now();
+                let mut s = status.lock().unwrap();
+                s.error.clear();
+                s.rune = "Waiting to apply".into();
+                s.spell = "Waiting to apply".into();
+                s.setup = None;
+            }
+            if done.all(&config) {
+                watch_swap(api, &settings, &mut config, &status, &mut applied_pair);
+                // Applied (and possibly moved by the player): the key in use now.
+                flash_before = Some(config.flash.clone());
+                break 'tick Some(Duration::from_millis(900));
+            }
+            if Instant::now() < retry_at {
+                break 'tick Some(Duration::from_millis(900));
+            }
+            retry_at = Instant::now() + Duration::from_secs(10);
+            let provider_champion = client::recommendation_champion(champion, queue, map);
+            let champion_name = client::champion_name(api, provider_champion);
+            let mut setup = status
+                .lock()
+                .unwrap()
+                .setup
+                .clone()
+                .unwrap_or_else(|| Setup {
+                    champion: champion_name.clone(),
+                    champion_icon: client::champion_icon(provider_champion),
+                    lane: assigned_lane.clone(),
+                    mode: mode_label(mode).into(),
+                    ..Default::default()
+                });
+            fetch_icons(api, &icons, &[&setup.champion_icon]);
+            // Only runes and spells show as work in progress; an item set that is
+            // still waiting for OP.GG retries quietly.
+            if !done.settled(&config) {
+                let mut s = status.lock().unwrap();
+                s.busy = true;
+                s.title = "Sorting your setup".into();
+                s.detail = client::champion_label(&champion_name, &lane);
+                s.activity = "Fetching the recommended runes and spells".into();
+                s.setup = Some(setup.clone());
+            }
+            // Swiftplay has its own Flash/Smite/Heal IDs and skips provider spells,
+            // so they are applied even when recommendations cannot be fetched.
+            if config.spells
+                && !done.spells
+                && client::is_jade(queue, map)
+                && *settings.lock().unwrap() == config
+                && still_selected(api, champion, &assigned_lane, queue)
+            {
+                let pair = client::jade_spells(&assigned_lane, &config.flash);
+                match client::apply_spells(api, &pair) {
+                    Ok(()) => {
+                        done.spells = true;
+                        setup.spells = spell_assets(&meta, &pair);
+                        setup.spells_applied = true;
+                        applied_pair = Some(pair);
+                        status.lock().unwrap().spell = "Applied and confirmed".into();
+                    }
+                    Err(e) => {
+                        let mut s = status.lock().unwrap();
+                        s.busy = false;
+                        s.spell = "Could not apply".into();
+                        s.error = e;
+                        break 'tick Some(Duration::from_millis(900));
+                    }
+                }
+            }
+            if !default_lane.is_empty() {
+                lane = default_lane.into();
+            }
+            let data = match &cache {
+                Some((k, l, d)) if *k == active_key => {
+                    lane = l.clone();
+                    Ok(d.clone())
+                }
+                _ => {
+                    if lane.is_empty() || mode == "classic" {
+                        let summary = client::remote(&format!(
+                            "/api/GLOBAL/champions/{mode}/{provider_champion}/summaries?tier={tier}&version="
+                        ));
+                        // Without a usable summary, recommendations start from top lane.
+                        lane = client::recommended_lane(summary.ok().as_ref(), &lane, mode);
+                    }
+                    let path = client::recommendation_path(mode, provider_champion, &lane, tier);
+                    let data = client::remote(&path);
+                    if let Ok(d) = &data {
+                        cache = Some((active_key.clone(), lane.clone(), d.clone()));
+                    }
+                    data
+                }
+            };
+            if let Err(e) = &data {
+                log_once(&mut logged, format!("OP.GG: {e}"));
+            }
+            // A network response can arrive after the player changed champion or left select.
+            if *settings.lock().unwrap() != config
+                || !still_selected(api, champion, &assigned_lane, queue)
+            {
+                active_key.clear();
+                break 'tick Some(Duration::from_millis(900));
+            }
+            // League's own recommendation, fetched only if OP.GG cannot help.
+            let league = OnceCell::new();
+            let league = || {
+                league
+                    .get_or_init(|| {
+                        client::league_recommendation(
+                            api,
+                            provider_champion,
+                            &assigned_lane,
+                            map_id,
+                        )
+                    })
+                    .as_ref()
+            };
+            // With no assigned role, League's default position names the page.
+            let league_lane = |rec: &Value| {
+                if assigned_lane.is_empty() && mode_label(mode).is_empty() {
+                    client::position_lane(rec["position"].as_str().unwrap_or("")).to_owned()
+                } else {
+                    lane.clone()
+                }
+            };
+            if mode_label(mode).is_empty() {
+                setup.lane = lane.clone();
+            }
+            let mut errors = Vec::new();
+            if config.runes && !done.runes {
+                let page = match data
+                    .as_ref()
+                    .map_err(String::clone)
+                    .and_then(|d| client::rune_page(d, &champion_name, &lane))
+                {
+                    Ok(page) => Ok(page),
+                    Err(e) => match league().and_then(|r| {
+                        let l = league_lane(r);
+                        client::league_rune_page(r, &champion_name, &l).map(|p| (p, l))
+                    }) {
+                        Some((page, l)) => {
+                            setup.from_league = true;
+                            if mode_label(mode).is_empty() {
+                                setup.lane = l;
+                            }
+                            Ok(page)
+                        }
+                        None => Err(e),
+                    },
+                };
+                match page.and_then(|p| {
+                    client::apply_runes(api, &p)?;
                     Ok(p)
                 }) {
-                Ok(pair) => {
-                    done.spells = true;
-                    setup.spells = spell_assets(&meta, &pair);
-                    setup.spells_applied = true;
-                    applied_pair = Some(pair);
-                    status.lock().unwrap().spell = "Applied and confirmed".into();
-                }
-                Err(e) => {
-                    status.lock().unwrap().spell = "Could not apply".into();
-                    errors.push(e);
+                    Ok(page) => {
+                        done.runes = true;
+                        rune_assets(&mut setup, &meta, &page);
+                        setup.runes_applied = true;
+                        status.lock().unwrap().rune = "Applied and confirmed".into();
+                    }
+                    Err(e) => {
+                        status.lock().unwrap().rune = "Could not apply".into();
+                        errors.push(e);
+                    }
                 }
             }
-        }
-        // The item set needs OP.GG's build data; without it, try again later.
-        if config.items && !done.items {
-            if let Ok(d) = &data {
-                setup.skills = client::skill_order(d);
-                let label = match mode_label(mode) {
-                    "" => client::champion_label(&champion_name, &setup.lane),
-                    m => format!("{champion_name} · {m}"),
+            if config.spells
+                && !done.spells
+                && *settings.lock().unwrap() == config
+                && still_selected(api, champion, &assigned_lane, queue)
+            {
+                let pair = match data
+                    .as_ref()
+                    .ok()
+                    .and_then(|d| client::recommended_spells(d, queue, map, &config.flash))
+                {
+                    Some(pair) => Some(pair),
+                    None => {
+                        let pair = league().and_then(|r| client::league_spells(r, &config.flash));
+                        setup.from_league |= pair.is_some();
+                        pair
+                    }
                 };
-                match client::item_set(d, champion, &label, map_id) {
-                    None => done.items = true, // no build data for this pick
-                    Some(set) => match client::apply_item_set(api, Some(&set)) {
-                        Ok(_) => {
-                            done.items = true;
-                            setup.items_applied = true;
-                        }
-                        Err(e) => errors.push(e),
-                    },
+                match pair
+                    .ok_or_else(|| "No complete spell recommendation is available.".to_string())
+                    .and_then(|p| {
+                        client::apply_spells(api, &p)?;
+                        Ok(p)
+                    }) {
+                    Ok(pair) => {
+                        done.spells = true;
+                        setup.spells = spell_assets(&meta, &pair);
+                        setup.spells_applied = true;
+                        applied_pair = Some(pair);
+                        status.lock().unwrap().spell = "Applied and confirmed".into();
+                    }
+                    Err(e) => {
+                        status.lock().unwrap().spell = "Could not apply".into();
+                        errors.push(e);
+                    }
                 }
             }
-        }
-        fetch_icons(api, &icons, &setup_icons(&setup));
-        let mut s = status.lock().unwrap();
-        s.busy = false;
-        s.error = errors.join(" ");
-        if !s.error.is_empty() {
-            log_once(&mut logged, format!("Needs a hand: {}", s.error));
-        }
-        if done.settled(&config) {
-            s.title = "Setup applied".into();
-            s.detail = if setup.from_league {
-                "League's own picks. OP.GG was out of reach.".into()
+            // The item set needs OP.GG's build data; without it, try again later.
+            if config.items && !done.items {
+                if let Ok(d) = &data {
+                    setup.skills = client::skill_order(d);
+                    let label = match mode_label(mode) {
+                        "" => client::champion_label(&champion_name, &setup.lane),
+                        m => format!("{champion_name} · {m}"),
+                    };
+                    match client::item_set(d, champion, &label, map_id) {
+                        None => done.items = true, // no build data for this pick
+                        Some(set) => match client::apply_item_set(api, Some(&set)) {
+                            Ok(_) => {
+                                done.items = true;
+                                setup.items_applied = true;
+                            }
+                            Err(e) => errors.push(e),
+                        },
+                    }
+                }
+            }
+            fetch_icons(api, &icons, &setup_icons(&setup));
+            let mut s = status.lock().unwrap();
+            s.busy = false;
+            s.error = errors.join(" ");
+            if !s.error.is_empty() {
+                log_once(&mut logged, format!("Needs a hand: {}", s.error));
+            }
+            if done.settled(&config) {
+                s.title = "Setup applied".into();
+                s.detail = if setup.from_league {
+                    "League's own picks. OP.GG was out of reach.".into()
+                } else {
+                    "That went reasonably well.".into()
+                };
+                s.activity = "Confirmed by the League client".into();
+                s.last_applied = system::local_time();
+                log_once(&mut logged, applied_line(&setup, &config));
             } else {
-                "That went reasonably well.".into()
-            };
-            s.activity = "Confirmed by the League client".into();
-            s.last_applied = system::local_time();
-            log_once(&mut logged, applied_line(&setup, &config));
-        } else {
-            s.title = "Needs a hand".into();
-            s.detail = "See the note below. We'll retry on our own.".into();
+                s.title = "Needs a hand".into();
+                s.detail = "See the note below. We'll retry on our own.".into();
+            }
+            s.setup = Some(setup);
+            Some(Duration::from_millis(900))
+        };
+        if wait_for_wake(seen_wake, pause) {
+            discover_now = true;
         }
-        s.setup = Some(setup);
     }
 }
 
@@ -896,5 +974,29 @@ mod tests {
             items: false,
         };
         assert!(done.all(&config));
+    }
+    #[test]
+    fn paused_worker_wakes_immediately_on_stop() {
+        let settings: SharedSettings = Arc::new(Mutex::new(Settings {
+            runes: false,
+            spells: false,
+            ..Default::default()
+        }));
+        let status: SharedStatus = Default::default();
+        let icons: Icons = Default::default();
+        let (s, st, i) = (settings.clone(), status.clone(), icons.clone());
+        let handle = thread::spawn(move || run(s, st, i));
+        let start = Instant::now();
+        while status.lock().unwrap().phase != Phase::Paused
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(status.lock().unwrap().phase, Phase::Paused);
+        let stop_at = Instant::now();
+        status.lock().unwrap().stop = true;
+        wake();
+        handle.join().unwrap();
+        assert!(stop_at.elapsed() < Duration::from_millis(500));
     }
 }

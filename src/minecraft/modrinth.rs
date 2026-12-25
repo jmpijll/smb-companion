@@ -183,53 +183,110 @@ fn base() -> Result<PathBuf, String> {
 /// starts; its own Java runtimes are checked too, in case a record is missing.
 /// When Modrinth's database cannot be read, any Java process counts.
 pub fn game_running() -> bool {
-    let javas = crate::system::java_processes();
-    let Ok(base) = base() else {
-        return !javas.is_empty();
-    };
-    match running_in(&base.join("app.db"), &base, &javas) {
-        Ok(running) => running,
-        Err(_) => !javas.is_empty(),
+    any_minecraft_running(&crate::system::java_processes())
+}
+
+/// Checks already-enumerated Java processes without doing another process sweep.
+pub(crate) fn any_minecraft_running(javas: &[(u32, Option<PathBuf>)]) -> bool {
+    if javas.is_empty() {
+        return false;
     }
+    let Ok(base) = base() else {
+        return true;
+    };
+    running_in(&base.join("app.db"), &base, javas).unwrap_or(true)
+}
+
+type FileStamp = (Option<std::time::SystemTime>, u64);
+
+struct RunningCache {
+    db: PathBuf,
+    base_lower: String,
+    db_stamp: FileStamp,
+    wal_stamp: Option<FileStamp>,
+    recorded: Vec<u32>,
+    runtimes_lower: Vec<String>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| (m.modified().ok(), m.len()))
+}
+
+fn wal_path(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push("-wal");
+    PathBuf::from(name)
+}
+
+fn running_cache() -> &'static std::sync::Mutex<Option<RunningCache>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<RunningCache>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 fn running_in(db: &Path, base: &Path, javas: &[(u32, Option<PathBuf>)]) -> Result<bool, String> {
     use rusqlite::{Connection, OpenFlags};
-    if !db.is_file() {
-        return Err("no Modrinth database".into());
+    if javas.is_empty() {
+        return Ok(false);
     }
-    let c = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| e.to_string())?;
-    c.busy_timeout(std::time::Duration::from_secs(2))
-        .map_err(|e| e.to_string())?;
-    let recorded: Vec<u32> = c
-        .prepare("SELECT pid FROM processes")
-        .and_then(|mut q| {
-            q.query_map([], |r| r.get::<_, i64>(0))?
-                .map(|r| r.map(|p| p as u32))
-                .collect()
-        })
-        .map_err(|e| e.to_string())?;
-    let runtimes: Vec<PathBuf> = c
-        .prepare("SELECT path FROM java_versions")
-        .and_then(|mut q| {
-            q.query_map([], |r| r.get::<_, String>(0))?
-                .map(|r| r.map(PathBuf::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(db_stamp) = file_stamp(db) else {
+        return Err("no Modrinth database".into());
+    };
+    let wal_stamp = file_stamp(&wal_path(db));
     let lower = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
-    let base = lower(base);
-    let runtimes: Vec<String> = runtimes.iter().map(|p| lower(p)).collect();
+    let mut slot = running_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let base_lower = lower(base);
+    let cache_hit = slot.as_ref().is_some_and(|c| {
+        c.db == db
+            && c.base_lower == base_lower
+            && c.db_stamp == db_stamp
+            && c.wal_stamp == wal_stamp
+    });
+    if !cache_hit {
+        let c = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| e.to_string())?;
+        c.busy_timeout(std::time::Duration::from_secs(2))
+            .map_err(|e| e.to_string())?;
+        let recorded: Vec<u32> = c
+            .prepare("SELECT pid FROM processes")
+            .and_then(|mut q| {
+                q.query_map([], |r| r.get::<_, i64>(0))?
+                    .map(|r| r.map(|p| p as u32))
+                    .collect()
+            })
+            .map_err(|e| e.to_string())?;
+        let runtimes_lower: Vec<String> = c
+            .prepare("SELECT path FROM java_versions")
+            .and_then(|mut q| {
+                q.query_map([], |r| r.get::<_, String>(0))?
+                    .map(|r| r.map(|s| lower(Path::new(&s))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        *slot = Some(RunningCache {
+            db: db.to_path_buf(),
+            base_lower,
+            db_stamp,
+            wal_stamp,
+            recorded,
+            runtimes_lower,
+        });
+    }
+    let cached = slot.as_ref().unwrap();
     Ok(javas.iter().any(|(pid, path)| match path {
         // A Java process Windows won't describe: assume it might be the game.
         None => true,
         Some(path) => {
             let path = lower(path);
-            recorded.contains(pid) || path.starts_with(&base) || runtimes.contains(&path)
+            cached.recorded.contains(pid)
+                || path.starts_with(&cached.base_lower)
+                || cached.runtimes_lower.contains(&path)
         }
     }))
 }
@@ -343,6 +400,7 @@ mod tests {
         let base = Path::new("C:/Users/P/AppData/Roaming/ModrinthApp");
         // No Java, or only an IDE's Java: free to update.
         assert!(!running_in(&db, base, &[]).unwrap());
+        assert!(!running_in(&t.0.join("missing.db"), base, &[]).unwrap());
         let ide = [java(10, "C:/Program Files/JetBrains/jbr/bin/java.exe")];
         assert!(!running_in(&db, base, &ide).unwrap());
         // Modrinth's own runtime, a configured runtime, or a recorded game: wait.

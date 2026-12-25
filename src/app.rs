@@ -99,7 +99,12 @@ impl Companion {
             live,
             minecraft_selected,
             // `--screenshot <png> --live` also reads Modrinth (read-only at first).
-            minecraft: MinecraftPage::new(connect && !demo, demo || !connect),
+            // Defer initial Modrinth discovery/feed fetch when started hidden.
+            minecraft: MinecraftPage::new_with_defer(
+                connect && !demo,
+                demo || !connect,
+                start_hidden,
+            ),
             settings,
             status,
             icons,
@@ -125,6 +130,7 @@ impl Companion {
             self.save_error = s.save().err().unwrap_or_default();
         }
         *self.settings.lock().unwrap() = s;
+        worker::wake();
     }
 
     /// Texture for an icon fetched from the League client, if it has arrived.
@@ -177,6 +183,7 @@ impl Companion {
             }
             if theme::button(ui, "Minecraft", self.minecraft_selected).clicked() {
                 self.minecraft_selected = true;
+                self.minecraft.ensure_started();
             }
         });
     }
@@ -556,6 +563,9 @@ impl eframe::App for Companion {
         } else {
             status.busy
         };
+        if self.minecraft_selected && system::window_visible() {
+            self.minecraft.ensure_started();
+        }
         let content = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -648,6 +658,8 @@ impl Companion {
 impl Drop for Companion {
     fn drop(&mut self) {
         self.status.lock().unwrap().stop = true;
+        worker::wake();
+        self.minecraft.stop();
         remove_tray();
     }
 }
@@ -750,6 +762,7 @@ fn create_tray(ctx: &egui::Context, status: SharedStatus) -> bool {
             c.request_repaint();
         } else if event.id == quit_id {
             status.lock().unwrap().stop = true;
+            worker::wake();
             remove_tray();
             std::process::exit(0);
         }

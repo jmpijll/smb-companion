@@ -58,8 +58,7 @@ fn main() -> eframe::Result {
         ));
     }
     // Never open over a running game: start in the tray instead.
-    let start_hidden =
-        live && (background || system::game_running() || system::minecraft_running());
+    let start_hidden = live && (background || system::any_game_running());
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(system::APP_NAME)

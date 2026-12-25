@@ -2,10 +2,11 @@
 //! one instance, low priority, tray-first startup and window control that
 //! never activates the window unless the player asked for it.
 use std::{
-    ffi::OsStr,
+    collections::HashMap,
+    ffi::{OsStr, OsString},
     io::Write,
-    os::windows::ffi::OsStrExt,
-    path::PathBuf,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, AtomicIsize, Ordering},
@@ -15,31 +16,28 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, RECT,
-        SYSTEMTIME,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HWND, RECT,
+        STILL_ACTIVE, SYSTEMTIME,
     },
     System::{
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        },
+        ProcessStatus::K32EnumProcesses,
         Registry::{
             RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
             RRF_RT_REG_SZ,
         },
         SystemInformation::GetLocalTime,
         Threading::{
-            CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenMutexW, OpenProcess,
-            QueryFullProcessImageNameW, SetEvent, SetPriorityClass, WaitForMultipleObjects,
-            BELOW_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE, INFINITE,
+            CreateEventW, CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenEventW,
+            OpenMutexW, OpenProcess, QueryFullProcessImageNameW, SetEvent, SetPriorityClass,
+            WaitForMultipleObjects, BELOW_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE, INFINITE,
             PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_SYNCHRONIZE,
         },
     },
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, SetForegroundWindow,
-        SetWindowPos, ShowWindow, SystemParametersInfoW, ASFW_ANY, SPI_GETWORKAREA, SWP_HIDEWINDOW,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-        SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+        AllowSetForegroundWindow, FindWindowW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        ASFW_ANY, SPI_GETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
     },
 };
 
@@ -241,70 +239,199 @@ pub fn lower_priority() {
     unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
 }
 
-/// Process ID of the first running process with this executable name.
-fn find_process(exe: &str) -> Option<u32> {
-    find_processes(exe).into_iter().next()
+#[derive(Default)]
+struct ProcessCache {
+    pids: Vec<u32>,
+    entries: HashMap<u32, (u64, Option<PathBuf>)>,
+    generation: u64,
 }
 
-/// Every running process with one of these executable names.
-fn find_processes(exe: &str) -> Vec<u32> {
-    let mut found = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return found;
+impl ProcessCache {
+    /// Refreshes live PIDs with `K32EnumProcesses`, querying the image path
+    /// only for newly appeared PIDs and pruning dead ones in place.
+    fn refresh(&mut self) {
+        if self.pids.is_empty() {
+            self.pids.resize(1024, 0);
         }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut entry) != 0;
-        while ok {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|c| *c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(exe) {
-                found.push(entry.th32ProcessID);
+        let count = loop {
+            let mut needed: u32 = 0;
+            let bytes = (self.pids.len() * std::mem::size_of::<u32>()) as u32;
+            if unsafe { K32EnumProcesses(self.pids.as_mut_ptr(), bytes, &mut needed) } == 0 {
+                return;
             }
-            ok = Process32NextW(snap, &mut entry) != 0;
+            let count = (needed as usize) / std::mem::size_of::<u32>();
+            if count < self.pids.len() || self.pids.len() >= (1 << 20) {
+                break count.min(self.pids.len());
+            }
+            self.pids.resize(self.pids.len() * 2, 0);
+        };
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
+        for &pid in &self.pids[..count] {
+            if pid == 0 {
+                continue;
+            }
+            if let Some(entry) = self.entries.get_mut(&pid) {
+                entry.0 = gen;
+            } else {
+                let path = process_path(pid);
+                self.entries.insert(pid, (gen, path));
+            }
         }
-        CloseHandle(snap);
+        self.entries.retain(|_, (g, _)| *g == gen);
     }
-    found
+}
+
+fn process_cache() -> &'static Mutex<ProcessCache> {
+    static CACHE: OnceLock<Mutex<ProcessCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ProcessCache::default()))
+}
+
+fn exe_matches(path: &Path, exe: &str) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    if exe.is_ascii() {
+        name.as_encoded_bytes().eq_ignore_ascii_case(exe.as_bytes())
+    } else {
+        name.to_string_lossy().eq_ignore_ascii_case(exe)
+    }
+}
+
+/// O(1) lookup of the process owning a top-level window by class and/or title.
+pub fn find_window_process(class: Option<&str>, title: Option<&str>) -> Option<u32> {
+    if class.is_none() && title.is_none() {
+        return None;
+    }
+    let class_w = class.map(wide);
+    let title_w = title.map(wide);
+    let hwnd = unsafe {
+        FindWindowW(
+            class_w.as_ref().map_or(null(), |w| w.as_ptr()),
+            title_w.as_ref().map_or(null(), |w| w.as_ptr()),
+        )
+    };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+/// True when `pid` still refers to a live process.
+#[allow(dead_code)]
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(process, &mut code) != 0;
+        CloseHandle(process);
+        ok && code == STILL_ACTIVE as u32
+    }
 }
 
 /// Full executable path of a running process, if Windows lets us read it.
 pub fn process_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
             return None;
         }
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
+        let mut stack_buf = [0u16; 1024];
+        let mut len = stack_buf.len() as u32;
+        if QueryFullProcessImageNameW(process, 0, stack_buf.as_mut_ptr(), &mut len) != 0 {
+            CloseHandle(process);
+            return Some(PathBuf::from(OsString::from_wide(
+                &stack_buf[..len as usize],
+            )));
+        }
+        let err = GetLastError();
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            CloseHandle(process);
+            return None;
+        }
+        let mut heap_buf = vec![0u16; 32_768];
+        let mut heap_len = heap_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, heap_buf.as_mut_ptr(), &mut heap_len) != 0;
         CloseHandle(process);
-        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        ok.then(|| PathBuf::from(OsString::from_wide(&heap_buf[..heap_len as usize])))
     }
 }
 
-/// Running Java processes with their executable paths (None when unreadable).
+/// Running Java processes with their executable paths (single PID-diff sweep).
 pub fn java_processes() -> Vec<(u32, Option<PathBuf>)> {
-    ["java.exe", "javaw.exe"]
+    let mut cache = process_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.refresh();
+    cache
+        .entries
         .iter()
-        .flat_map(|exe| find_processes(exe))
-        .map(|pid| (pid, process_path(pid)))
+        .filter_map(|(&pid, (_, path))| {
+            let p = path.as_deref()?;
+            (exe_matches(p, "java.exe") || exe_matches(p, "javaw.exe")).then(|| (pid, path.clone()))
+        })
         .collect()
 }
 
 /// True when the League game process (not just the client) is running.
 pub fn game_running() -> bool {
-    find_process("League of Legends.exe").is_some()
+    let mut cache = process_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.refresh();
+    cache.entries.values().any(|(_, path)| {
+        path.as_deref()
+            .is_some_and(|p| exe_matches(p, "League of Legends.exe"))
+    })
+}
+
+/// Combined startup check: League game or Modrinth Minecraft in a single sweep.
+pub fn any_game_running() -> bool {
+    let javas = {
+        let mut cache = process_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.refresh();
+        let mut javas = Vec::new();
+        for (&pid, (_, path)) in &cache.entries {
+            let Some(p) = path.as_deref() else {
+                continue;
+            };
+            if exe_matches(p, "League of Legends.exe") {
+                return true;
+            }
+            if exe_matches(p, "java.exe") || exe_matches(p, "javaw.exe") {
+                javas.push((pid, path.clone()));
+            }
+        }
+        javas
+    };
+    !javas.is_empty() && crate::minecraft::modrinth::any_minecraft_running(&javas)
 }
 
 /// Whether a process with this executable name is running.
 pub fn process_running(exe: &str) -> bool {
-    find_process(exe).is_some()
+    if exe.eq_ignore_ascii_case("Modrinth App.exe") {
+        if let Some(pid) = find_window_process(None, Some("Modrinth App")) {
+            if process_path(pid)
+                .as_deref()
+                .is_some_and(|p| exe_matches(p, "Modrinth App.exe"))
+            {
+                return true;
+            }
+        }
+    }
+    let mut cache = process_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.refresh();
+    cache
+        .entries
+        .values()
+        .any(|(_, path)| path.as_deref().is_some_and(|p| exe_matches(p, exe)))
 }
 
 /// Minecraft from Modrinth is running: pack files must not change now.
@@ -316,11 +443,28 @@ pub fn minecraft_running() -> bool {
 /// Folder of the running League client, wherever it is installed. Its
 /// lockfile lives next to it.
 pub fn league_client_dir() -> Option<PathBuf> {
-    ["LeagueClientUx.exe", "LeagueClient.exe"]
-        .iter()
-        .find_map(|exe| find_process(exe))
-        .and_then(process_path)
-        .and_then(|exe| exe.parent().map(PathBuf::from))
+    if let Some(pid) = find_window_process(Some("RCLIENT"), None) {
+        if let Some(exe) = process_path(pid) {
+            if exe_matches(&exe, "LeagueClientUx.exe") || exe_matches(&exe, "LeagueClient.exe") {
+                return exe.parent().map(PathBuf::from);
+            }
+        }
+    }
+    let mut cache = process_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.refresh();
+    let mut fallback = None;
+    for (_, path) in cache.entries.values() {
+        let Some(p) = path.as_deref() else {
+            continue;
+        };
+        if exe_matches(p, "LeagueClientUx.exe") {
+            return p.parent().map(PathBuf::from);
+        }
+        if fallback.is_none() && exe_matches(p, "LeagueClient.exe") {
+            fallback = p.parent().map(PathBuf::from);
+        }
+    }
+    fallback
 }
 
 /// Whether the player currently has the window on screen.
@@ -449,11 +593,14 @@ pub fn portable_dir() -> Option<PathBuf> {
 /// Installed by the setup (its uninstaller sits next to the exe), so the
 /// app may update itself with a newer setup.
 pub fn installed() -> bool {
-    portable_dir().is_none()
-        && std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").is_file()))
-            .unwrap_or(false)
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        portable_dir().is_none()
+            && std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").is_file()))
+                .unwrap_or(false)
+    })
 }
 
 /// Portable: the exe's own folder. Installed: %APPDATA%\SMB\LoL Companion,
@@ -472,4 +619,48 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_default()
         .join("SMB")
         .join("LoL Companion")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exe_matches_is_case_insensitive_without_allocation() {
+        assert!(exe_matches(
+            Path::new(r"C:\Riot Games\League of Legends\LeagueClientUx.exe"),
+            "leagueclientux.exe"
+        ));
+        assert!(exe_matches(
+            Path::new(r"C:\Users\P\AppData\Local\Modrinth App\Modrinth App.exe"),
+            "Modrinth App.exe"
+        ));
+        assert!(!exe_matches(
+            Path::new(r"C:\Program Files\App\other.exe"),
+            "java.exe"
+        ));
+        assert!(!exe_matches(Path::new(r"C:\"), "java.exe"));
+    }
+
+    #[test]
+    fn process_alive_reports_self_and_rejects_zero() {
+        assert!(process_alive(std::process::id()));
+        assert!(!process_alive(0));
+    }
+
+    #[test]
+    fn find_window_process_handles_empty_query() {
+        assert_eq!(find_window_process(None, None), None);
+    }
+
+    #[test]
+    fn process_cache_finds_current_executable() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy();
+        assert!(process_running(&name));
+        assert_eq!(
+            process_path(std::process::id()).as_deref(),
+            Some(exe.as_path())
+        );
+    }
 }

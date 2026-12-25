@@ -16,6 +16,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(4);
 pub struct Page {
     handle: Handle,
     live: bool,
+    started: bool,
     preview_settings: Option<Settings>,
     hook: Result<String, String>,
     copied: bool,
@@ -24,10 +25,16 @@ pub struct Page {
 }
 
 impl Page {
+    #[allow(dead_code)]
     pub fn new(live: bool, demo: bool) -> Self {
+        Self::new_with_defer(live, demo, false)
+    }
+
+    pub fn new_with_defer(live: bool, demo: bool, defer_startup: bool) -> Self {
         Self {
-            handle: Handle::new(live, demo),
+            handle: Handle::new_with_defer(live, demo, defer_startup),
             live,
+            started: !defer_startup || !live,
             preview_settings: None,
             hook: std::env::current_exe()
                 .map_err(|e| format!("Could not find the companion executable: {e}"))
@@ -36,6 +43,19 @@ impl Page {
             error: String::new(),
             looked: Instant::now(),
         }
+    }
+
+    /// Triggers the deferred initial Modrinth discovery once the tab is viewed.
+    pub fn ensure_started(&mut self) {
+        if !self.started && self.handle.try_discover() {
+            self.started = true;
+            self.looked = Instant::now();
+        }
+    }
+
+    /// Stops background polling cleanly on shutdown.
+    pub fn stop(&self) {
+        self.handle.stop();
     }
 
     pub fn busy(&self) -> bool {

@@ -12,7 +12,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -112,6 +112,7 @@ pub struct Handle {
     settings: Arc<Mutex<Settings>>,
     view: Arc<Mutex<View>>,
     tx: mpsc::SyncSender<Action>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     live: bool,
 }
 
@@ -152,8 +153,14 @@ fn save(s: &Settings) -> Result<(), String> {
     fs::rename(temp, p).map_err(|e| e.to_string())
 }
 impl Handle {
+    #[allow(dead_code)]
     pub fn new(live: bool, demo: bool) -> Self {
+        Self::new_with_defer(live, demo, false)
+    }
+
+    pub fn new_with_defer(live: bool, demo: bool, defer_startup: bool) -> Self {
         let (tx, rx) = mpsc::sync_channel(1);
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let loaded = if live {
             load()
         } else {
@@ -213,10 +220,14 @@ impl Handle {
             settings: Arc::new(Mutex::new(config)),
             view: Arc::new(Mutex::new(v)),
             tx,
+            stop,
             live,
         };
         if live {
             let settings = this.settings.clone();
+            let poll_settings = this.settings.clone();
+            let poll_stop = this.stop.clone();
+            let worker_stop = this.stop.clone();
             let view = this.view.clone();
             let schedule = this.tx.clone();
             // Pack checks while Minecraft is closed: shortly after start, every
@@ -225,7 +236,19 @@ impl Handle {
                 let mut next = Instant::now() + Duration::from_secs(60);
                 let mut modrinth_open = false;
                 loop {
-                    std::thread::sleep(Duration::from_secs(15));
+                    let (lock, cv) = &*poll_stop;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = cv
+                        .wait_timeout_while(guard, Duration::from_secs(15), |stopped| !*stopped)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    if !poll_settings.lock().unwrap().automatic || modrinth::missing() {
+                        modrinth_open = false;
+                        continue;
+                    }
                     let open = system::process_running("Modrinth App.exe");
                     if (open && !modrinth_open) || Instant::now() >= next {
                         let _ = schedule.try_send(Action::Background);
@@ -235,9 +258,14 @@ impl Handle {
                 }
             });
             std::thread::spawn(move || {
-                let _ = refresh(&settings.lock().unwrap(), &view, false);
-                remember_choice(&settings, &view);
+                if !defer_startup {
+                    let _ = refresh(&settings.lock().unwrap(), &view, false);
+                    remember_choice(&settings, &view);
+                }
                 while let Ok(action) = rx.recv() {
+                    if *worker_stop.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                        break;
+                    }
                     let config = settings.lock().unwrap().clone();
                     let quiet = matches!(action, Action::Look | Action::Background);
                     if !quiet {
@@ -280,8 +308,22 @@ impl Handle {
             settings: Default::default(),
             view: Arc::new(Mutex::new(view)),
             tx,
+            stop: Arc::new((Mutex::new(false), Condvar::new())),
             live: false,
         }
+    }
+    /// Stops the background Modrinth poller cleanly.
+    pub fn stop(&self) {
+        let (lock, cv) = &*self.stop;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
+    /// Queues an initial discovery when startup was deferred in background mode.
+    pub fn try_discover(&self) -> bool {
+        if !self.live {
+            return true;
+        }
+        self.tx.try_send(Action::Discover).is_ok()
     }
     pub fn snapshot(&self) -> View {
         self.view.lock().unwrap().clone()
