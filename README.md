@@ -138,14 +138,14 @@ cargo build --release
 To publish, bump `version` in `Cargo.toml`, then push a matching tag. GitHub Actions tests, packages and creates the release:
 
 ```sh
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
 Then ship it to installed copies. On the maintainer's PC, once the release is up:
 
 ```powershell
-pwsh packaging\sign-update.ps1 -Tag v0.5.0
+pwsh packaging\sign-update.ps1 -Tag v0.6.0
 ```
 
 This signs the installer with the release key (`~\.smb-companion-release\update-key.pk8`, never in CI) and
