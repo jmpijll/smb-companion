@@ -25,7 +25,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 url = "2.5"
 zip = { version = "6", default-features = false, features = ["deflate"] }
 tray-icon = "0.21"
-ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json", "gzip"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
