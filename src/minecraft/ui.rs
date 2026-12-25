@@ -17,6 +17,7 @@ const LAUNCHING_DISPLAY: Duration = Duration::from_secs(10);
 pub struct Page {
     handle: Handle,
     live: bool,
+    started: bool,
     preview_settings: Option<Settings>,
     frame_view: Option<View>,
     frame_settings: Option<Settings>,
@@ -27,10 +28,16 @@ pub struct Page {
 }
 
 impl Page {
+    #[allow(dead_code)]
     pub fn new(live: bool, demo: bool) -> Self {
+        Self::new_with_defer(live, demo, false)
+    }
+
+    pub fn new_with_defer(live: bool, demo: bool, defer_startup: bool) -> Self {
         Self {
-            handle: Handle::new(live, demo),
+            handle: Handle::new_with_defer(live, demo, defer_startup),
             live,
+            started: !defer_startup || !live,
             preview_settings: None,
             frame_view: None,
             frame_settings: None,
@@ -48,6 +55,19 @@ impl Page {
     pub fn begin_frame(&mut self) {
         self.frame_view = Some(self.handle.snapshot());
         self.frame_settings = Some(self.load_settings());
+    }
+
+    /// Triggers the deferred initial Modrinth discovery once the tab is viewed.
+    pub fn ensure_started(&mut self) {
+        if !self.started && self.handle.try_discover() {
+            self.started = true;
+            self.looked = Instant::now();
+        }
+    }
+
+    /// Stops background polling cleanly on shutdown.
+    pub fn stop(&self) {
+        self.handle.stop();
     }
 
     pub fn end_frame(&mut self) {

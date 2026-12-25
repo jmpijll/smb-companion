@@ -12,7 +12,13 @@ use crate::{
     worker::{Phase, SharedStatus},
 };
 use serde_json::Value;
-use std::{path::PathBuf, process::Command, thread, time::Duration};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::Duration,
+};
 
 const FIRST_CHECK: Duration = Duration::from_secs(3 * 60);
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -96,17 +102,27 @@ fn check_and_install(status: &SharedStatus) -> Result<(), String> {
         }
         return Ok(());
     }
-    let setup = client::download(&update.url, MAX_SETUP as usize)?;
-    if setup.len() as u64 != update.size || sha256_hex(&setup) != update.sha256 {
-        return Err("The downloaded installer did not match the signed update; discarded.".into());
-    }
     let dir = std::env::temp_dir().join("smb-lol-update");
-    let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("smb-companion-v{}-setup.exe", update.version));
-    std::fs::write(&path, &setup).map_err(|_| "Could not save the installer.")?;
+    let reused = installer_matches(&path, update.size, &update.sha256);
+    if !reused {
+        let setup = client::download(&update.url, MAX_SETUP as usize)?;
+        if setup.len() as u64 != update.size || sha256_hex(&setup) != update.sha256 {
+            return Err(
+                "The downloaded installer did not match the signed update; discarded.".into(),
+            );
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(&path, &setup).map_err(|_| "Could not save the installer.")?;
+    }
     system::log(&format!(
-        "Version {} downloaded; installing when League is quiet.",
-        update.version
+        "Version {} {}; installing when League is quiet.",
+        update.version,
+        if reused {
+            "already downloaded"
+        } else {
+            "downloaded"
+        }
     ));
     while !quiet_moment(status) {
         if status.lock().unwrap().stop {
@@ -217,6 +233,36 @@ fn sha256_hex(bytes: &[u8]) -> String {
     signing::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
+/// Checks an already-downloaded installer without buffering up to `MAX_SETUP` in RAM.
+fn installer_matches(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_size {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let Ok(n) = file.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > expected_size {
+            return false;
+        }
+        ctx.update(&buf[..n]);
+    }
+    total == expected_size && signing::hex(ctx.finish().as_ref()) == expected_sha256
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +370,20 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn cached_installer_is_reused_only_when_size_and_sha256_match() {
+        let path =
+            std::env::temp_dir().join(format!("smb-update-cache-test-{}.exe", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(!installer_matches(&path, 3, &sha256_hex(b"abc")));
+        std::fs::write(&path, b"abc").unwrap();
+        let sha = sha256_hex(b"abc");
+        assert!(installer_matches(&path, 3, &sha));
+        assert!(!installer_matches(&path, 4, &sha));
+        assert!(!installer_matches(&path, 3, &sha256_hex(b"abd")));
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The live feeds: `cargo test update::tests::live -- --ignored`.

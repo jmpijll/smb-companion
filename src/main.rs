@@ -185,13 +185,12 @@ fn main() -> eframe::Result {
         None
     };
     // Never open over a running game: start in the tray instead.
-    let mut start_hidden =
-        live && (background || system::game_running() || system::minecraft_running());
+    let mut start_hidden = live && (background || system::any_game_running());
     if system::consume_pending_show() {
         start_hidden = false;
     }
 
-    let services = app::init_services(live, demo, connect);
+    let services = app::init_services(live, demo, connect, start_hidden);
     if start_hidden && services.has_tray {
         // Zero-GL headless tray mode: stay in a pure Win32 message loop until
         // the user opens the window or asks to quit.
@@ -200,6 +199,7 @@ fn main() -> eframe::Result {
             system::quit_requested() || HEADLESS_ACTION.load(Ordering::SeqCst) != HEADLESS_RUN
         });
         if system::quit_requested() || HEADLESS_ACTION.load(Ordering::SeqCst) == HEADLESS_QUIT {
+            services.minecraft.stop();
             app::shutdown_tray_and_stop(&services.status);
             return Ok(());
         }

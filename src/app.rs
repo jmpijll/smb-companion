@@ -52,7 +52,7 @@ pub struct Services {
     pub has_tray: bool,
 }
 
-pub fn init_services(live: bool, demo: bool, connect: bool) -> Services {
+pub fn init_services(live: bool, demo: bool, connect: bool, defer_minecraft: bool) -> Services {
     let demo = demo || std::env::args().any(|arg| arg == "--demo-minecraft");
     let settings = Arc::new(Mutex::new(if live {
         Settings::load()
@@ -84,7 +84,12 @@ pub fn init_services(live: bool, demo: bool, connect: bool) -> Services {
         status,
         icons,
         // `--screenshot <png> --live` also reads Modrinth (read-only at first).
-        minecraft: MinecraftPage::new(connect && !demo, demo || !connect),
+        // Defer initial Modrinth discovery/feed fetch when started hidden.
+        minecraft: MinecraftPage::new_with_defer(
+            connect && !demo,
+            demo || !connect,
+            defer_minecraft,
+        ),
         has_tray,
     }
 }
@@ -161,6 +166,7 @@ impl Companion {
             self.save_error = s.save().err().unwrap_or_default();
         }
         *self.settings.lock().unwrap() = s;
+        worker::wake();
     }
 
     /// Texture for an icon fetched from the League client, if it has arrived.
@@ -224,6 +230,7 @@ impl Companion {
             }
             if theme::button(ui, "Minecraft", self.minecraft_selected).clicked() {
                 self.minecraft_selected = true;
+                self.minecraft.ensure_started();
             }
         });
     }
@@ -618,6 +625,9 @@ impl eframe::App for Companion {
         } else {
             status.busy
         };
+        if self.minecraft_selected && visible {
+            self.minecraft.ensure_started();
+        }
         let ppp = ctx.pixels_per_point();
         let chrome_margin = ctx.input(|i| {
             let vp = i.viewport();
@@ -740,12 +750,15 @@ impl Drop for Companion {
     fn drop(&mut self) {
         self.status.lock().unwrap().stop = true;
         system::set_ui_context(None);
+        worker::wake();
+        self.minecraft.stop();
         remove_tray();
     }
 }
 
 pub fn shutdown_tray_and_stop(status: &SharedStatus) {
     status.lock().unwrap().stop = true;
+    worker::wake();
     remove_tray();
 }
 
@@ -885,6 +898,7 @@ fn create_tray(status: SharedStatus) -> bool {
             system::show_window();
         } else if event.id == quit_id {
             status.lock().unwrap().stop = true;
+            worker::wake();
             remove_tray();
             if system::ui_active() {
                 std::process::exit(0);
