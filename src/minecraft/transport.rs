@@ -1,10 +1,11 @@
 //! Bounded, hash-verified transport. No credentials, private APIs, or implicit redirects.
 use super::{
     channel::{self, Channel, Content, Pack, PackRef},
-    pack::PackFile,
+    pack::PackSource,
 };
+use ring::digest::{Context, SHA512};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -104,6 +105,35 @@ fn replace_file(src: &Path, dest: &Path) -> Result<(), String> {
     }
     let _ = fs::remove_file(dest);
     fs::rename(src, dest).map_err(|e| e.to_string())
+}
+
+fn hash_file_sha512(path: &Path, max: u64) -> Result<(u64, String), String> {
+    let mut f = fs::File::open(path).map_err(|_| "A local channel/cache file is unavailable")?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if len > max {
+        return Err("A local file exceeds its size limit".into());
+    }
+    let mut context = Context::new(&SHA512);
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max {
+            return Err("A local file exceeds its size limit".into());
+        }
+        context.update(&buf[..n]);
+    }
+    let digest = context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((total, digest))
 }
 
 enum FetchOutcome {
@@ -234,51 +264,53 @@ impl Source {
             store(&path, &bytes)?;
             return Ok(pack);
         }
-        self.download_resumable(&location, &path, r.size, false, |bytes| {
-            channel::read_pack(bytes, r)
+        self.download_resumable_file(&location, &path, r.size, false, |part| {
+            let bytes = bounded_file(part, r.size)?;
+            channel::read_pack(&bytes, r)
         })
     }
-    pub fn materialize(
+    /// Materialize only the requested paths into streaming pack sources.
+    /// Missing downloads run concurrently (up to 6 workers) over a pooled
+    /// keep-alive agent with retry and HTTP `Range` resume, streaming straight
+    /// to disk without buffering large jars in RAM.
+    pub fn materialize_needed(
         &self,
         pack: &Pack,
-        baseline: &BTreeMap<String, String>,
-        profile: &Path,
-    ) -> Result<Vec<PackFile>, String> {
+        needed: &[&str],
+    ) -> Result<BTreeMap<String, PackSource>, String> {
         struct DownloadJob {
             path: String,
             sha512: String,
             urls: Vec<String>,
             size: u64,
         }
-        let mut needed: Vec<(&String, &super::channel::Entry)> = Vec::new();
         let mut jobs: Vec<DownloadJob> = Vec::new();
-        let mut queued = std::collections::HashSet::<String>::new();
-        for (path, entry) in pack {
+        let mut queued = HashSet::<String>::new();
+        for &path in needed {
             self.remaining()?;
-            if entry.optional && !baseline.contains_key(path) && !profile.join(path).exists() {
-                continue;
-            }
+            let entry = pack
+                .get(path)
+                .ok_or_else(|| format!("Pack entry missing during preparation: {path}"))?;
             if let Content::Download { urls, size } = &entry.content {
                 let cached = self.cache.join(&entry.sha512);
-                let hit = bounded_file(&cached, *size)
-                    .is_ok_and(|b| b.len() as u64 == *size && channel::hash512(&b) == entry.sha512);
-                if !hit && queued.insert(entry.sha512.clone()) {
+                let cache_hit =
+                    fs::metadata(&cached).is_ok_and(|m| m.is_file() && m.len() == *size);
+                if !cache_hit && queued.insert(entry.sha512.clone()) {
                     jobs.push(DownloadJob {
-                        path: path.clone(),
+                        path: path.to_owned(),
                         sha512: entry.sha512.clone(),
                         urls: urls.clone(),
                         size: *size,
                     });
                 }
             }
-            needed.push((path, entry));
         }
         if !jobs.is_empty() {
             let workers = MAX_PARALLEL_DOWNLOADS.min(jobs.len());
+            let job_count = jobs.len();
             let queue: Mutex<VecDeque<(usize, DownloadJob)>> =
                 Mutex::new(jobs.into_iter().enumerate().collect());
             let results: Mutex<Vec<Option<Result<(), String>>>> = Mutex::new(Vec::new());
-            let job_count = queue.lock().unwrap().len();
             results.lock().unwrap().resize_with(job_count, || None);
             let failed = AtomicBool::new(false);
             std::thread::scope(|scope| {
@@ -304,30 +336,64 @@ impl Source {
             }
             self.remaining()?;
         }
-        let mut result = Vec::with_capacity(needed.len());
-        for (path, entry) in needed {
+        let mut result = BTreeMap::new();
+        for &path in needed {
             self.remaining()?;
-            let bytes = match &entry.content {
-                Content::Inline(b) => b.clone(),
-                Content::Download { size, .. } => {
-                    let cached = self.cache.join(&entry.sha512);
-                    let b = bounded_file(&cached, *size)?;
-                    if b.len() as u64 != *size {
+            let entry = pack
+                .get(path)
+                .ok_or_else(|| format!("Pack entry missing during preparation: {path}"))?;
+            let source = match &entry.content {
+                Content::Inline(b) => {
+                    if channel::hash512(b) != entry.sha512 {
                         return Err("A staged pack file failed verification".into());
                     }
-                    b
+                    PackSource::Inline(b.clone())
                 }
+                Content::Download { .. } => PackSource::CachedFile(self.cache.join(&entry.sha512)),
             };
-            if channel::hash512(&bytes) != entry.sha512 {
-                return Err("A staged pack file failed verification".into());
-            }
-            result.push(PackFile {
-                path: path.clone(),
-                bytes,
-                mutable: entry.mutable,
-            });
+            result.insert(path.to_owned(), source);
         }
         Ok(result)
+    }
+    /// Remove unreferenced SHA-512 blobs, superseded `.mrpack` archives, and
+    /// their stale `.part`/`.part.etag` sidecars from `minecraft-cache`, keeping
+    /// only the active pack's blobs and archive.
+    pub fn gc(&self, active_pack: &Pack, active_archive: &PackRef) {
+        let Ok(dir) = fs::read_dir(&self.cache) else {
+            return;
+        };
+        let keep_blobs: BTreeSet<&str> = active_pack
+            .values()
+            .filter_map(|e| match &e.content {
+                Content::Download { .. } => Some(e.sha512.as_str()),
+                Content::Inline(_) => None,
+            })
+            .collect();
+        let keep_archive = format!("{}.mrpack", active_archive.sha256);
+        for item in dir.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = item.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let base = name
+                .strip_suffix(".part.etag")
+                .or_else(|| name.strip_suffix(".part"))
+                .unwrap_or(name);
+            let stale_blob = channel::hex(base, 128) && !keep_blobs.contains(base);
+            let stale_archive = base
+                .strip_suffix(".mrpack")
+                .is_some_and(|stem| channel::hex(stem, 64))
+                && base != keep_archive;
+            if stale_blob || stale_archive {
+                let _ = fs::remove_file(item.path());
+            }
+        }
     }
     fn download_mod(
         &self,
@@ -343,8 +409,9 @@ impl Source {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            match self.download_resumable(url, &dest, size, true, |bytes| {
-                if bytes.len() as u64 == size && channel::hash512(bytes) == sha512 {
+            match self.download_resumable_file(url, &dest, size, true, |part| {
+                let (len, digest) = hash_file_sha512(part, size)?;
+                if len == size && digest == sha512 {
                     Ok(())
                 } else {
                     Err("A mod download did not match its checksum".into())
@@ -356,7 +423,7 @@ impl Source {
         }
         Err(format!("Could not prepare {path}: {failure}"))
     }
-    fn download_resumable<T, F>(
+    fn download_resumable_file<T, F>(
         &self,
         location: &str,
         dest: &Path,
@@ -365,27 +432,30 @@ impl Source {
         verify: F,
     ) -> Result<T, String>
     where
-        F: Fn(&[u8]) -> Result<T, String>,
+        F: Fn(&Path) -> Result<T, String>,
     {
+        if !location.contains("://") {
+            return Err("Mod downloads require HTTPS".into());
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let part = PathBuf::from(format!("{}.part", dest.display()));
         let etag_path = PathBuf::from(format!("{}.part.etag", dest.display()));
         // Reuse a complete partial file left over from an interrupted final move.
-        if let Ok(existing) = bounded_file(&part, max) {
-            if existing.len() as u64 == max {
-                if let Ok(val) = verify(&existing) {
+        if let Ok(meta) = fs::metadata(&part) {
+            if meta.len() == max {
+                if let Ok(val) = verify(&part) {
                     replace_file(&part, dest)?;
                     let _ = fs::remove_file(&etag_path);
                     return Ok(val);
                 }
                 let _ = fs::remove_file(&part);
                 let _ = fs::remove_file(&etag_path);
+            } else if meta.len() > max {
+                let _ = fs::remove_file(&part);
+                let _ = fs::remove_file(&etag_path);
             }
-        } else if fs::metadata(&part).is_ok_and(|m| m.len() > max) {
-            let _ = fs::remove_file(&part);
-            let _ = fs::remove_file(&etag_path);
         }
         let mut last_err = String::new();
         let mut retried_416 = false;
@@ -403,7 +473,7 @@ impl Source {
             } else {
                 None
             };
-            let step = (|| -> Result<Option<T>, FetchError> {
+            let step = (|| -> Result<T, FetchError> {
                 for redirects in 0..=5 {
                     validate_url(&current, mod_file).map_err(FetchError::Fatal)?;
                     self.remaining().map_err(FetchError::Fatal)?;
@@ -561,12 +631,11 @@ impl Source {
                     file.sync_all()
                         .map_err(|e| FetchError::Fatal(e.to_string()))?;
                     drop(file);
-                    let bytes = bounded_file(&part, max).map_err(FetchError::Fatal)?;
-                    match verify(&bytes) {
+                    match verify(&part) {
                         Ok(val) => {
                             replace_file(&part, dest).map_err(FetchError::Fatal)?;
                             let _ = fs::remove_file(&etag_path);
-                            return Ok(Some(val));
+                            return Ok(val);
                         }
                         Err(e) => {
                             let _ = fs::remove_file(&part);
@@ -578,8 +647,7 @@ impl Source {
                 Err(FetchError::Fatal("Download redirects exhausted".into()))
             })();
             match step {
-                Ok(Some(val)) => return Ok(val),
-                Ok(None) => unreachable!(),
+                Ok(val) => return Ok(val),
                 Err(FetchError::Fatal(e)) => return Err(e),
                 Err(FetchError::Transient(e)) => {
                     last_err = e;
@@ -590,6 +658,24 @@ impl Source {
             }
         }
         Err(last_err)
+    }
+    #[cfg(test)]
+    fn fetch_to_cache(
+        &self,
+        location: &str,
+        dest: &Path,
+        expected_size: u64,
+        expected_sha512: &str,
+        mod_file: bool,
+    ) -> Result<(), String> {
+        self.download_resumable_file(location, dest, expected_size, mod_file, |part| {
+            let (len, digest) = hash_file_sha512(part, expected_size)?;
+            if len == expected_size && digest == expected_sha512 {
+                Ok(())
+            } else {
+                Err("A mod download did not match its checksum".into())
+            }
+        })
     }
     #[cfg(test)]
     fn fetch(&self, location: &str, max: u64, mod_file: bool) -> Result<Vec<u8>, String> {
@@ -668,9 +754,15 @@ impl Source {
                     {
                         return Err(FetchError::Fatal("Download exceeds its size limit".into()));
                     }
+                    let cap = response
+                        .header("Content-Length")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&n| n <= max)
+                        .map(|n| n.min(16 * 1024 * 1024) as usize)
+                        .unwrap_or(0);
                     let etag = response.header("ETag").and_then(valid_header_value);
                     let mut reader = response.into_reader();
-                    let mut data = Vec::new();
+                    let mut data = Vec::with_capacity(cap);
                     let mut buffer = [0u8; 65536];
                     loop {
                         self.remaining().map_err(FetchError::Fatal)?;
@@ -733,10 +825,11 @@ fn validate_url(location: &str, mod_file: bool) -> Result<(), String> {
 }
 fn bounded_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     let mut f = fs::File::open(path).map_err(|_| "A local channel/cache file is unavailable")?;
-    if f.metadata().map_err(|e| e.to_string())?.len() > max {
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if len > max {
         return Err("A local file exceeds its size limit".into());
     }
-    let mut b = Vec::new();
+    let mut b = Vec::with_capacity(len as usize);
     Read::by_ref(&mut f)
         .take(max + 1)
         .read_to_end(&mut b)
@@ -747,7 +840,6 @@ fn bounded_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
     let parent = path.parent().ok_or("Cache folder missing")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let temp = path.with_extension(format!(
@@ -778,7 +870,6 @@ fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     fn server(response: &str) -> String {
-        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let response = response.to_owned();
@@ -827,11 +918,7 @@ mod tests {
     }
     #[test]
     fn channel_uses_etag_and_304_not_modified() {
-        use std::io::{Read, Write};
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
+        use std::sync::{atomic::AtomicUsize, Arc};
         let body = serde_json::json!({
             "schema": 1,
             "pack": {
@@ -875,7 +962,9 @@ mod tests {
                         saw_srv.store(true, Ordering::SeqCst);
                     }
                     stream
-                        .write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                        )
                         .unwrap();
                 }
             }
@@ -899,7 +988,6 @@ mod tests {
     }
     #[test]
     fn resumes_partial_download_with_range_and_verifies_sha512() {
-        use std::io::{Read, Write};
         use std::sync::Arc;
         let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         let split = payload.len() * 40 / 100;
@@ -912,7 +1000,6 @@ mod tests {
         let sir = saw_if_range.clone();
         let p = payload.clone();
         let srv = std::thread::spawn(move || {
-            // Attempt 1: send 40% and drop connection mid-stream.
             let (mut s1, _) = listener.accept().unwrap();
             let mut req = [0u8; 4096];
             let _ = s1.read(&mut req);
@@ -924,12 +1011,10 @@ mod tests {
             s1.write_all(&p[..split]).unwrap();
             s1.flush().unwrap();
             drop(s1);
-            // Attempt 2: serve remaining 60% via 206 Partial Content.
             let (mut s2, _) = listener.accept().unwrap();
             let n = s2.read(&mut req).unwrap_or(0);
             let text = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
-            let expected_range = format!("range: bytes={split}-");
-            if text.contains(&expected_range) {
+            if text.contains(&format!("range: bytes={split}-")) {
                 sr.store(true, Ordering::SeqCst);
             }
             if text.contains("if-range: \"mod-v1\"") {
@@ -953,13 +1038,7 @@ mod tests {
         let dest = cache.join(&sha);
         let url = format!("http://{address}/mod.jar");
         source
-            .download_resumable(&url, &dest, payload.len() as u64, true, |b| {
-                if channel::hash512(b) == sha {
-                    Ok(())
-                } else {
-                    Err("hash mismatch".into())
-                }
-            })
+            .fetch_to_cache(&url, &dest, payload.len() as u64, &sha, true)
             .unwrap();
         srv.join().unwrap();
         assert!(saw_range.load(Ordering::SeqCst));
@@ -971,15 +1050,16 @@ mod tests {
     }
     #[test]
     fn retries_transient_503_then_succeeds() {
-        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
             let (mut s1, _) = listener.accept().unwrap();
             let mut req = [0u8; 4096];
             let _ = s1.read(&mut req);
-            s1.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .unwrap();
+            s1.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
             let (mut s2, _) = listener.accept().unwrap();
             let _ = s2.read(&mut req);
             s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
@@ -995,22 +1075,20 @@ mod tests {
     #[test]
     fn materialize_downloads_in_parallel_preserving_order() {
         use super::super::channel::Entry;
-        use std::io::{Read, Write};
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
+        use std::sync::{atomic::AtomicUsize, Arc};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let mut pack = Pack::new();
         let mut payloads = std::collections::HashMap::new();
+        let mut needed_owned = Vec::new();
         for i in 0..12u8 {
             let body = vec![i + 1; 4096];
             let sha = channel::hash512(&body);
             let name = format!("mods/m{i:02}.jar");
             payloads.insert(format!("/{i}.jar"), body);
+            needed_owned.push(name.clone());
             pack.insert(
                 name,
                 Entry {
@@ -1024,6 +1102,7 @@ mod tests {
                 },
             );
         }
+        let needed: Vec<&str> = needed_owned.iter().map(String::as_str).collect();
         let payloads = Arc::new(payloads);
         let active_srv = active.clone();
         let peak_srv = peak.clone();
@@ -1063,9 +1142,7 @@ mod tests {
         let cache = std::env::temp_dir().join(format!("smb-par-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&cache);
         let source = Source::new("unused".into(), cache.clone());
-        let files = source
-            .materialize(&pack, &BTreeMap::new(), Path::new("."))
-            .unwrap();
+        let files = source.materialize_needed(&pack, &needed).unwrap();
         srv.join().unwrap();
         assert_eq!(files.len(), 12);
         assert!(
@@ -1073,11 +1150,125 @@ mod tests {
             "expected parallel downloads"
         );
         assert!(peak.load(Ordering::SeqCst) <= MAX_PARALLEL_DOWNLOADS);
-        for (i, f) in files.iter().enumerate() {
-            assert_eq!(f.path, format!("mods/m{i:02}.jar"));
-            assert_eq!(f.bytes[0], (i as u8) + 1);
+        for (i, (path, src)) in files.iter().enumerate() {
+            assert_eq!(path, &format!("mods/m{i:02}.jar"));
+            match src {
+                PackSource::CachedFile(p) => assert_eq!(fs::read(p).unwrap()[0], (i as u8) + 1),
+                PackSource::Inline(_) => panic!("expected CachedFile"),
+            }
         }
         let _ = fs::remove_dir_all(cache);
+    }
+    #[test]
+    fn streams_mod_download_directly_to_cache_and_rejects_bad_hash() {
+        let cache = std::env::temp_dir().join(format!(
+            "smb-stream-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = Source::new("unused".into(), cache.clone());
+        let body = b"streaming-mod-bytes";
+        let sha = channel::hash512(body);
+        let url = server(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        ));
+        let dest = cache.join(&sha);
+        source
+            .fetch_to_cache(&url, &dest, body.len() as u64, &sha, true)
+            .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        let bad_url =
+            server("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil");
+        let bad_sha = "f".repeat(128);
+        assert!(source
+            .fetch_to_cache(&bad_url, &cache.join(&bad_sha), 4, &bad_sha, true)
+            .is_err());
+        assert!(!cache.join(&bad_sha).exists());
+        let leftovers: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp") || name.ends_with(".part") || name.ends_with(".part.etag")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&cache);
+    }
+    #[test]
+    fn cache_gc_prunes_only_unreferenced_blobs_and_superseded_archives() {
+        let cache = std::env::temp_dir().join(format!(
+            "smb-gc-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(cache.join("install")).unwrap();
+        let active_blob = "a".repeat(128);
+        let orphan_blob = "b".repeat(128);
+        let inline_sha = "c".repeat(128);
+        let active_mrpack = format!("{}.mrpack", "1".repeat(64));
+        let old_mrpack = format!("{}.mrpack", "2".repeat(64));
+        fs::write(cache.join(&active_blob), b"keep").unwrap();
+        fs::write(cache.join(&orphan_blob), b"drop").unwrap();
+        fs::write(cache.join(format!("{orphan_blob}.part")), b"drop-part").unwrap();
+        fs::write(cache.join(format!("{orphan_blob}.part.etag")), b"drop-etag").unwrap();
+        fs::write(cache.join(&inline_sha), b"drop-inline").unwrap();
+        fs::write(cache.join(&active_mrpack), b"keep-pack").unwrap();
+        fs::write(cache.join(&old_mrpack), b"drop-pack").unwrap();
+        fs::write(cache.join("install/SMB 0.18.2.mrpack"), b"keep-install").unwrap();
+        fs::write(cache.join("notes.txt"), b"keep-other").unwrap();
+        let mut pack = Pack::new();
+        pack.insert(
+            "mods/a.jar".into(),
+            channel::Entry {
+                sha512: active_blob.clone(),
+                optional: false,
+                mutable: false,
+                content: Content::Download {
+                    urls: vec!["https://cdn.modrinth.com/a.jar".into()],
+                    size: 4,
+                },
+            },
+        );
+        pack.insert(
+            "config/c.json".into(),
+            channel::Entry {
+                sha512: inline_sha.clone(),
+                optional: false,
+                mutable: true,
+                content: Content::Inline(b"x".to_vec()),
+            },
+        );
+        let active_ref = PackRef {
+            version: "0.18.2".into(),
+            min_version: "0.18.1".into(),
+            url: "packs/smb-0.18.2.mrpack".into(),
+            sha256: "1".repeat(64),
+            size: 9,
+            minecraft: "26.3".into(),
+            loader: "fabric".into(),
+            loader_version: "0.20.1".into(),
+        };
+        let source = Source::new("unused".into(), cache.clone());
+        source.gc(&pack, &active_ref);
+        assert!(cache.join(&active_blob).exists());
+        assert!(cache.join(&active_mrpack).exists());
+        assert!(cache.join("install/SMB 0.18.2.mrpack").exists());
+        assert!(cache.join("notes.txt").exists());
+        assert!(!cache.join(&orphan_blob).exists());
+        assert!(!cache.join(format!("{orphan_blob}.part")).exists());
+        assert!(!cache.join(format!("{orphan_blob}.part.etag")).exists());
+        assert!(!cache.join(&inline_sha).exists());
+        assert!(!cache.join(&old_mrpack).exists());
+        let _ = fs::remove_dir_all(&cache);
     }
     /// Talks to the public feed: `cargo test live_feed -- --ignored`.
     #[test]

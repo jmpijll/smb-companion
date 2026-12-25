@@ -32,12 +32,50 @@ impl Drop for Temp {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn file(path: &str, bytes: &str, mutable: bool) -> PackFile {
-    PackFile {
-        path: path.into(),
-        bytes: bytes.as_bytes().to_vec(),
-        mutable,
+struct MemFile {
+    entry: PackEntry,
+    bytes: Vec<u8>,
+}
+fn file(path: &str, bytes: &str, mutable: bool) -> MemFile {
+    let raw = bytes.as_bytes().to_vec();
+    MemFile {
+        entry: PackEntry {
+            path: path.into(),
+            sha512: hash(&raw),
+            size: raw.len() as u64,
+            mutable,
+        },
+        bytes: raw,
     }
+}
+fn apply_mem(
+    lock: &ProfileLock,
+    baseline: &BTreeMap<String, String>,
+    files: &[MemFile],
+    version: &str,
+    repair: bool,
+    busy: impl Fn() -> bool,
+) -> Result<InstallReport, String> {
+    let entries: Vec<PackEntry> = files
+        .iter()
+        .map(|f| PackEntry {
+            path: f.entry.path.clone(),
+            sha512: f.entry.sha512.clone(),
+            size: f.entry.size,
+            mutable: f.entry.mutable,
+        })
+        .collect();
+    apply(lock, baseline, &entries, version, repair, busy, |needed| {
+        Ok(needed
+            .iter()
+            .filter_map(|p| {
+                files
+                    .iter()
+                    .find(|f| f.entry.path == *p)
+                    .map(|f| ((*p).to_owned(), PackSource::Inline(f.bytes.clone())))
+            })
+            .collect())
+    })
 }
 fn hash(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA512, bytes)
@@ -55,7 +93,7 @@ fn adoption_removes_only_exact_owned_files_and_preserves_personal_files() {
     t.write("saves/world/level.dat", b"world");
     let lock = t.lock();
     let baseline = BTreeMap::from([("mods/old.jar".into(), hash(b"old"))]);
-    let report = apply(
+    let report = apply_mem(
         &lock,
         &baseline,
         &[file("mods/new.jar", "new", false)],
@@ -85,7 +123,7 @@ fn mutable_three_way_preserves_edits_and_deletions_across_upgrades() {
             file("config/deleted.txt", s, true),
         ]
     };
-    apply(
+    apply_mem(
         &lock,
         &BTreeMap::new(),
         &defaults("one"),
@@ -98,7 +136,7 @@ fn mutable_three_way_preserves_edits_and_deletions_across_upgrades() {
     fs::remove_file(t.0.join("config/deleted.txt")).unwrap();
     for (version, shipped) in [("1.0.1", "two"), ("1.0.2", "three")] {
         let baseline = owned_files(&lock).unwrap();
-        let report = apply(&lock, &baseline, &defaults(shipped), version, false, || {
+        let report = apply_mem(&lock, &baseline, &defaults(shipped), version, false, || {
             false
         })
         .unwrap();
@@ -123,7 +161,7 @@ fn removed_then_reintroduced_defaults_preserve_player_edits_and_deletions() {
             file("config/deleted.txt", value, true),
         ]
     };
-    apply(
+    apply_mem(
         &lock,
         &BTreeMap::new(),
         &defaults("old"),
@@ -135,10 +173,10 @@ fn removed_then_reintroduced_defaults_preserve_player_edits_and_deletions() {
     t.write("config/edited.txt", b"player");
     fs::remove_file(t.0.join("config/deleted.txt")).unwrap();
     let baseline = owned_files(&lock).unwrap();
-    apply(&lock, &baseline, &[], "1.0.1", false, || false).unwrap();
+    apply_mem(&lock, &baseline, &[], "1.0.1", false, || false).unwrap();
     let retained = owned_files(&lock).unwrap();
     assert_eq!(retained, baseline);
-    apply(&lock, &retained, &defaults("new"), "1.0.2", false, || false).unwrap();
+    apply_mem(&lock, &retained, &defaults("new"), "1.0.2", false, || false).unwrap();
     assert_eq!(t.read("config/edited.txt"), b"player");
     assert!(!t.0.join("config/deleted.txt").exists());
     assert_eq!(
@@ -184,7 +222,7 @@ fn immutable_conflicts_and_unowned_collisions_fail_before_any_change() {
         } else {
             BTreeMap::new()
         };
-        assert!(apply(
+        assert!(apply_mem(
             &lock,
             &baseline,
             &[
@@ -210,12 +248,12 @@ fn missing_pack_files_come_back_unless_disabled_in_modrinth() {
         file("mods/a.jar", "old", false),
         file("mods/b.jar", "old", false),
     ];
-    apply(&lock, &BTreeMap::new(), &files, "1.0.0", false, || false).unwrap();
+    apply_mem(&lock, &BTreeMap::new(), &files, "1.0.0", false, || false).unwrap();
     fs::remove_file(t.0.join("mods/a.jar")).unwrap();
     // Modrinth's "disable" renames the jar.
     fs::rename(t.0.join("mods/b.jar"), t.0.join("mods/b.jar.disabled")).unwrap();
     let baseline = owned_files(&lock).unwrap();
-    apply(&lock, &baseline, &files, "1.0.0", false, || false).unwrap();
+    apply_mem(&lock, &baseline, &files, "1.0.0", false, || false).unwrap();
     assert_eq!(t.read("mods/a.jar"), b"old");
     assert!(!t.0.join("mods/b.jar").exists());
     assert_eq!(t.read("mods/b.jar.disabled"), b"old");
@@ -225,11 +263,11 @@ fn repair_replaces_a_changed_pack_mod() {
     let t = Temp::new();
     let lock = t.lock();
     let files = [file("mods/a.jar", "old", false)];
-    apply(&lock, &BTreeMap::new(), &files, "1.0.0", false, || false).unwrap();
+    apply_mem(&lock, &BTreeMap::new(), &files, "1.0.0", false, || false).unwrap();
     t.write("mods/a.jar", b"changed");
     let baseline = owned_files(&lock).unwrap();
-    assert!(apply(&lock, &baseline, &files, "1.0.0", false, || false).is_err());
-    apply(&lock, &baseline, &files, "1.0.0", true, || false).unwrap();
+    assert!(apply_mem(&lock, &baseline, &files, "1.0.0", false, || false).is_err());
+    apply_mem(&lock, &baseline, &files, "1.0.0", true, || false).unwrap();
     assert_eq!(t.read("mods/a.jar"), b"old");
 }
 #[test]
@@ -238,7 +276,7 @@ fn shader_settings_written_by_the_game_stay_the_players() {
     let lock = t.lock();
     let path = "shaderpacks/Complementary.zip.txt";
     assert!(crate::minecraft::channel::mutable_path(path));
-    apply(
+    apply_mem(
         &lock,
         &BTreeMap::new(),
         &[file(path, "default", true)],
@@ -249,7 +287,7 @@ fn shader_settings_written_by_the_game_stay_the_players() {
     .unwrap();
     t.write(path, b"player");
     let baseline = owned_files(&lock).unwrap();
-    apply(
+    apply_mem(
         &lock,
         &baseline,
         &[file(path, "new default", true)],
@@ -265,7 +303,7 @@ fn a_file_already_matching_the_pack_is_adopted() {
     let t = Temp::new();
     let lock = t.lock();
     t.write("mods/a.jar", b"same");
-    apply(
+    apply_mem(
         &lock,
         &BTreeMap::new(),
         &[file("mods/a.jar", "same", false)],
@@ -280,7 +318,7 @@ fn a_file_already_matching_the_pack_is_adopted() {
 fn busy_defers_before_mutation() {
     let t = Temp::new();
     let lock = t.lock();
-    assert!(apply(
+    assert!(apply_mem(
         &lock,
         &BTreeMap::new(),
         &[file("mods/a.jar", "new", false)],
@@ -313,7 +351,7 @@ fn unsafe_and_case_colliding_paths_are_rejected() {
         let t = Temp::new();
         let lock = t.lock();
         assert!(
-            apply(
+            apply_mem(
                 &lock,
                 &BTreeMap::new(),
                 &[file(path, "bad", false)],
@@ -327,7 +365,7 @@ fn unsafe_and_case_colliding_paths_are_rejected() {
     }
     let t = Temp::new();
     let lock = t.lock();
-    assert!(apply(
+    assert!(apply_mem(
         &lock,
         &BTreeMap::new(),
         &[
@@ -348,7 +386,7 @@ fn hardlink_replacement_does_not_modify_shared_content() {
     fs::hard_link(t.0.join("shared"), t.0.join("mods/a.jar")).unwrap();
     let lock = t.lock();
     let baseline = BTreeMap::from([("mods/a.jar".into(), hash(b"old"))]);
-    apply(
+    apply_mem(
         &lock,
         &baseline,
         &[file("mods/a.jar", "new", false)],
@@ -373,7 +411,7 @@ fn readonly_file_failure_does_not_poison_later_repairs() {
     perms.set_readonly(true);
     fs::set_permissions(&path, perms.clone()).unwrap();
     let baseline = BTreeMap::from([("mods/a.jar".into(), hash(b"old"))]);
-    let _ = apply(
+    let _ = apply_mem(
         &lock,
         &baseline,
         &[file("mods/a.jar", "new", false)],
@@ -384,7 +422,7 @@ fn readonly_file_failure_does_not_poison_later_repairs() {
     perms.set_readonly(false);
     fs::set_permissions(&path, perms).unwrap();
     recover(&lock, || false).unwrap();
-    apply(
+    apply_mem(
         &lock,
         &baseline,
         &[file("mods/a.jar", "new", false)],
@@ -482,7 +520,7 @@ fn missing_profile_is_not_a_safe_disabled_hook_target() {
 fn actual_partial_apply_retains_journal_and_recovers_old_installation() {
     let t = Temp::new();
     let lock = t.lock();
-    apply(
+    apply_mem(
         &lock,
         &BTreeMap::new(),
         &[
@@ -496,16 +534,33 @@ fn actual_partial_apply_retains_journal_and_recovers_old_installation() {
     .unwrap();
     let baseline = owned_files(&lock).unwrap();
     let busy = || fs::read(t.0.join("mods/a.jar")).unwrap() == b"new";
-    assert!(apply(
+    let entries = vec![
+        PackEntry {
+            path: "mods/a.jar".into(),
+            sha512: hash(b"new"),
+            size: 3,
+            mutable: false,
+        },
+        PackEntry {
+            path: "mods/z.jar".into(),
+            sha512: hash(b"new"),
+            size: 3,
+            mutable: false,
+        },
+    ];
+    // Use Duration::ZERO to deterministically interrupt between file 0 and file 1.
+    assert!(apply_inner(
         &lock,
         &baseline,
-        &[
-            file("mods/a.jar", "new", false),
-            file("mods/z.jar", "new", false)
-        ],
+        &entries,
         "1.0.1",
         false,
-        busy
+        &busy,
+        Duration::ZERO,
+        &|needed| Ok(needed
+            .iter()
+            .map(|p| ((*p).to_owned(), PackSource::Inline(b"new".to_vec())))
+            .collect())
     )
     .is_err());
     assert!(has_pending(&t.0).unwrap());
@@ -548,7 +603,7 @@ fn invalid_baseline_existing_case_collision_and_changed_obsolete_file_are_safe()
     let t = Temp::new();
     let lock = t.lock();
     t.write("mods/A.jar", b"personal");
-    assert!(apply(
+    assert!(apply_mem(
         &lock,
         &BTreeMap::new(),
         &[file("mods/a.jar", "bad", false)],
@@ -563,7 +618,7 @@ fn invalid_baseline_existing_case_collision_and_changed_obsolete_file_are_safe()
         BTreeMap::from([("mods/A.jar".into(), "bad".into())]),
         BTreeMap::from([("mods/A.jar".into(), hash(b"old"))]),
     ] {
-        assert!(apply(&lock, &baseline, &[], "1.0.0", true, || false).is_err());
+        assert!(apply_mem(&lock, &baseline, &[], "1.0.0", true, || false).is_err());
         assert_eq!(t.read("mods/A.jar"), b"personal");
     }
 }
@@ -572,7 +627,7 @@ fn invalid_baseline_existing_case_collision_and_changed_obsolete_file_are_safe()
 fn corrupted_state_and_downgrades_do_not_authorize_writes() {
     let t = Temp::new();
     let lock = t.lock();
-    apply(
+    apply_mem(
         &lock,
         &BTreeMap::new(),
         &[file("mods/a.jar", "old", false)],
@@ -582,7 +637,7 @@ fn corrupted_state_and_downgrades_do_not_authorize_writes() {
     )
     .unwrap();
     let baseline = owned_files(&lock).unwrap();
-    assert!(apply(
+    assert!(apply_mem(
         &lock,
         &baseline,
         &[file("mods/a.jar", "bad", false)],
@@ -592,7 +647,7 @@ fn corrupted_state_and_downgrades_do_not_authorize_writes() {
     )
     .is_err());
     t.write(".smb-companion/state.json", b"not json");
-    assert!(apply(
+    assert!(apply_mem(
         &lock,
         &baseline,
         &[file("mods/a.jar", "bad", false)],
@@ -682,7 +737,7 @@ fn junctions_are_rejected_without_touching_their_target() {
         String::from_utf8_lossy(&status.stderr)
     );
     let lock = t.lock();
-    assert!(apply(
+    assert!(apply_mem(
         &lock,
         &BTreeMap::new(),
         &[file("mods/a.jar", "bad", false)],
@@ -702,7 +757,7 @@ fn symlinks_are_rejected_without_touching_their_target() {
     outside.write("a.jar", b"outside");
     std::os::unix::fs::symlink(&outside.0, t.0.join("mods")).unwrap();
     let lock = t.lock();
-    assert!(apply(
+    assert!(apply_mem(
         &lock,
         &BTreeMap::new(),
         &[file("mods/a.jar", "bad", false)],
@@ -712,4 +767,156 @@ fn symlinks_are_rejected_without_touching_their_target() {
     )
     .is_err());
     assert_eq!(outside.read("a.jar"), b"outside");
+}
+#[test]
+fn legacy_state_upgrades_and_noop_skips_materialize_and_transaction_writes() {
+    let t = Temp::new();
+    t.write("mods/a.jar", b"same");
+    let h = hash(b"same");
+    // Legacy 0.5.0 state.json without size/mtime_ns fields.
+    t.write(
+        ".smb-companion/state.json",
+        serde_json::json!({
+            "schema": 1,
+            "version": "1.0.0",
+            "files": { "mods/a.jar": { "hash": h, "mutable": false } }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let lock = t.lock();
+    let baseline = owned_files(&lock).unwrap();
+    let entry = PackEntry {
+        path: "mods/a.jar".into(),
+        sha512: h.clone(),
+        size: 4,
+        mutable: false,
+    };
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    apply(
+        &lock,
+        &baseline,
+        &[PackEntry {
+            path: entry.path.clone(),
+            sha512: entry.sha512.clone(),
+            size: entry.size,
+            mutable: entry.mutable,
+        }],
+        "1.0.0",
+        false,
+        || false,
+        |needed| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert!(needed.is_empty());
+            Ok(BTreeMap::new())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!t.0.join(".smb-companion/transaction").exists());
+    let upgraded_state = fs::read(t.0.join(".smb-companion/state.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&upgraded_state).unwrap();
+    assert_eq!(parsed["files"]["mods/a.jar"]["size"], 4);
+    assert!(parsed["files"]["mods/a.jar"]["mtime_ns"].is_number());
+    // Second run is a true no-op: zero materialize calls, no transaction, unchanged state bytes.
+    let state_mtime = fs::metadata(t.0.join(".smb-companion/state.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let calls2 = std::sync::atomic::AtomicUsize::new(0);
+    apply(
+        &lock,
+        &baseline,
+        &[entry],
+        "1.0.0",
+        false,
+        || false,
+        |_| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            panic!("materialize must not be called on no-op");
+        },
+    )
+    .unwrap();
+    assert_eq!(calls2.load(Ordering::SeqCst), 0);
+    assert!(!t.0.join(".smb-companion/transaction").exists());
+    assert!(!has_pending(&t.0).unwrap());
+    assert_eq!(
+        fs::metadata(t.0.join(".smb-companion/state.json"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        state_mtime
+    );
+}
+#[test]
+fn cached_file_streams_and_corrupt_cache_fails_closed() {
+    let t = Temp::new();
+    let cache = Temp::new();
+    cache.write("good.bin", b"hello-mod");
+    cache.write("bad.bin", b"evil!-mod");
+    let lock = t.lock();
+    let entry = PackEntry {
+        path: "mods/a.jar".into(),
+        sha512: hash(b"hello-mod"),
+        size: 9,
+        mutable: false,
+    };
+    // Corrupt cached file of the same length is rejected before journal/profile writes.
+    assert!(apply(
+        &lock,
+        &BTreeMap::new(),
+        &[PackEntry {
+            path: entry.path.clone(),
+            sha512: entry.sha512.clone(),
+            size: entry.size,
+            mutable: entry.mutable,
+        }],
+        "1.0.0",
+        false,
+        || false,
+        |_| Ok(BTreeMap::from([(
+            "mods/a.jar".into(),
+            PackSource::CachedFile(cache.0.join("bad.bin")),
+        )]))
+    )
+    .is_err());
+    assert!(!t.0.join("mods/a.jar").exists());
+    assert!(!has_pending(&t.0).unwrap());
+    assert!(!t.0.join(".smb-companion/transaction").exists());
+    // Valid cached file stages and commits cleanly.
+    apply(
+        &lock,
+        &BTreeMap::new(),
+        &[entry],
+        "1.0.0",
+        false,
+        || false,
+        |_| {
+            Ok(BTreeMap::from([(
+                "mods/a.jar".into(),
+                PackSource::CachedFile(cache.0.join("good.bin")),
+            )]))
+        },
+    )
+    .unwrap();
+    assert_eq!(t.read("mods/a.jar"), b"hello-mod");
+}
+#[test]
+fn busy_check_is_throttled_inside_commit_loop() {
+    let t = Temp::new();
+    let lock = t.lock();
+    let files: Vec<MemFile> = (0..129)
+        .map(|i| file(&format!("mods/m-{i:03}.jar"), &format!("mod-{i:03}"), false))
+        .collect();
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    apply_mem(&lock, &BTreeMap::new(), &files, "1.0.0", false, || {
+        checks.fetch_add(1, Ordering::SeqCst);
+        false
+    })
+    .unwrap();
+    let count = checks.load(Ordering::SeqCst);
+    assert!(
+        (4..=20).contains(&count),
+        "expected throttled busy_checks, got {count}"
+    );
 }

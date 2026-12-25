@@ -25,35 +25,103 @@ pub struct Discovery {
     pub executable: PathBuf,
     pub instances: Vec<Instance>,
 }
+type FileStamp = Option<(u64, Option<std::time::SystemTime>, Vec<u8>)>;
+type InstanceCacheKey = (PathBuf, PathBuf, FileStamp, FileStamp);
+static INSTANCE_CACHE: std::sync::Mutex<Option<(InstanceCacheKey, Vec<Instance>)>> =
+    std::sync::Mutex::new(None);
+
+fn wal_path(db: &Path) -> PathBuf {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+fn header_token(path: &Path, offset: u64, len: usize) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if f.seek(SeekFrom::Start(offset)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len];
+    match f.read_exact(&mut buf) {
+        Ok(()) => buf,
+        Err(_) => Vec::new(),
+    }
+}
+
+fn db_and_wal_stamps(db: &Path) -> (FileStamp, FileStamp) {
+    let wal = wal_path(db);
+    let wal_stamp = std::fs::metadata(&wal).ok().map(|m| {
+        let mtime = m.modified().ok();
+        let token = header_token(&wal, 0, 24);
+        (m.len(), mtime, token)
+    });
+    let db_stamp = std::fs::metadata(db).ok().map(|m| {
+        let mtime = m.modified().ok();
+        // When no WAL is present (rollback journal mode), include SQLite's
+        // 4-byte file change counter (offset 24) so rapid in-place updates
+        // within the same NTFS timestamp tick never serve stale instances.
+        let token = if wal_stamp.is_none() {
+            header_token(db, 24, 4)
+        } else {
+            Vec::new()
+        };
+        (m.len(), mtime, token)
+    });
+    (db_stamp, wal_stamp)
+}
+
 pub fn read_instances(db: &Path, base: &Path) -> Result<Vec<Instance>, String> {
-    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    use rusqlite::{Connection, OpenFlags};
+    let (db_stamp, wal_stamp) = db_and_wal_stamps(db);
+    let cacheable = db_stamp.as_ref().is_some_and(|(_, mt, _)| mt.is_some())
+        && wal_stamp.as_ref().is_none_or(|(_, mt, _)| mt.is_some());
+    let key = (db.to_owned(), base.to_owned(), db_stamp, wal_stamp);
+    if cacheable {
+        if let Ok(guard) = INSTANCE_CACHE.lock() {
+            if let Some((cached_key, cached)) = guard.as_ref() {
+                if cached_key == &key {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+    }
     let read = || -> rusqlite::Result<Vec<Instance>> {
         let c = Connection::open_with_flags(
             db,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         c.busy_timeout(std::time::Duration::from_secs(3))?;
-        let global: String = c
-            .query_row(
-                "SELECT coalesce(hook_pre_launch,'') FROM settings LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_default();
-        let custom: Option<String> = c
-            .query_row("SELECT custom_dir FROM settings LIMIT 1", [], |r| r.get(0))
-            .optional()?
-            .flatten();
-        let root = custom
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| base.to_owned())
-            .join("profiles");
-        let root =
-            std::fs::canonicalize(root).map_err(|_| rusqlite::Error::InvalidPath(base.into()))?;
-        let mut q=c.prepare("SELECT i.id,i.path,i.name,l.imported_version_number,s.game_version,s.loader,s.loader_version,coalesce(json_extract(o.overrides,'$.hooks.pre_launch'),''),coalesce(i.install_stage,'') FROM instances i JOIN instance_content_sets s ON s.id=i.applied_content_set_id JOIN instance_links l ON l.instance_id=i.id LEFT JOIN instance_launch_overrides o ON o.instance_id=i.id WHERE l.link_kind='imported_modpack' AND l.imported_name='SMB'")?;
+        let mut q = c.prepare(
+            "SELECT
+                i.id,
+                i.path,
+                i.name,
+                l.imported_version_number,
+                s.game_version,
+                s.loader,
+                s.loader_version,
+                coalesce(json_extract(o.overrides, '$.hooks.pre_launch'), ''),
+                coalesce(i.install_stage, ''),
+                coalesce((SELECT hook_pre_launch FROM settings LIMIT 1), ''),
+                (SELECT custom_dir FROM settings LIMIT 1),
+                coalesce(sf_rp.globally_enabled AND coalesce(sp_rp.enabled, sf_rp.new_instance_default), 0),
+                coalesce(sf_go.globally_enabled AND coalesce(sp_go.enabled, sf_go.new_instance_default), 0),
+                coalesce(sf_ms.globally_enabled AND coalesce(sp_ms.enabled, sf_ms.new_instance_default), 0)
+            FROM instances i
+            JOIN instance_content_sets s ON s.id = i.applied_content_set_id
+            JOIN instance_links l ON l.instance_id = i.id
+            LEFT JOIN instance_launch_overrides o ON o.instance_id = i.id
+            LEFT JOIN sync_feature_settings sf_rp ON sf_rp.feature = 'resource_packs'
+            LEFT JOIN instance_sync_preferences sp_rp ON sp_rp.instance_id = i.id AND sp_rp.feature = 'resource_packs'
+            LEFT JOIN sync_feature_settings sf_go ON sf_go.feature = 'game_options'
+            LEFT JOIN instance_sync_preferences sp_go ON sp_go.instance_id = i.id AND sp_go.feature = 'game_options'
+            LEFT JOIN sync_feature_settings sf_ms ON sf_ms.feature = 'multiplayer_servers'
+            LEFT JOIN instance_sync_preferences sp_ms ON sp_ms.instance_id = i.id AND sp_ms.feature = 'multiplayer_servers'
+            WHERE l.link_kind = 'imported_modpack' AND l.imported_name = 'SMB'",
+        )?;
         let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -65,13 +133,47 @@ pub fn read_instances(db: &Path, base: &Path) -> Result<Vec<Instance>, String> {
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, bool>(11)?,
+                r.get::<_, bool>(12)?,
+                r.get::<_, bool>(13)?,
             ))
         })?;
+        let mut root: Option<PathBuf> = None;
         let mut result = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for row in rows {
-            let (id, path, name, imported_version, minecraft, loader, loader_version, hook, stage) =
-                row?;
+            let (
+                id,
+                path,
+                name,
+                imported_version,
+                minecraft,
+                loader,
+                loader_version,
+                hook,
+                stage,
+                global,
+                custom,
+                sync_resources,
+                sync_options,
+                sync_servers,
+            ) = row?;
+            let root = match &root {
+                Some(r) => r,
+                None => {
+                    let raw_root = custom
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| base.to_owned())
+                        .join("profiles");
+                    let canonical = std::fs::canonicalize(raw_root)
+                        .map_err(|_| rusqlite::Error::InvalidPath(base.into()))?;
+                    root.insert(canonical)
+                }
+            };
             // Native paths are a single relative folder name. Never follow a profile junction.
             if path.is_empty() || path.contains(['/', '\\', ':']) || path == "." || path == ".." {
                 return Err(rusqlite::Error::InvalidPath(path.into()));
@@ -91,15 +193,7 @@ pub fn read_instances(db: &Path, base: &Path) -> Result<Vec<Instance>, String> {
             {
                 return Err(rusqlite::Error::InvalidPath(raw));
             }
-            let sync = |feature: &str| -> rusqlite::Result<bool> {
-                c.query_row("SELECT globally_enabled AND coalesce((SELECT enabled FROM instance_sync_preferences WHERE instance_id=?1 AND feature=?2),new_instance_default) FROM sync_feature_settings WHERE feature=?2",rusqlite::params![id,feature],|r|r.get(0)).optional().map(|v|v.unwrap_or(false))
-            };
             let global_pre_launch = hook.is_empty() && !global.is_empty();
-            let (sync_resources, sync_options, sync_servers) = (
-                sync("resource_packs")?,
-                sync("game_options")?,
-                sync("multiplayer_servers")?,
-            );
             result.push(Instance {
                 id,
                 name,
@@ -108,11 +202,7 @@ pub fn read_instances(db: &Path, base: &Path) -> Result<Vec<Instance>, String> {
                 minecraft,
                 loader,
                 loader_version,
-                pre_launch: if hook.is_empty() {
-                    global.clone()
-                } else {
-                    hook
-                },
+                pre_launch: if hook.is_empty() { global } else { hook },
                 global_pre_launch,
                 sync_resources,
                 sync_options,
@@ -123,7 +213,14 @@ pub fn read_instances(db: &Path, base: &Path) -> Result<Vec<Instance>, String> {
         }
         Ok(result)
     };
-    read().map_err(|e| format!("Could not read the supported Modrinth profile schema: {e}"))
+    let result =
+        read().map_err(|e| format!("Could not read the supported Modrinth profile schema: {e}"))?;
+    if cacheable {
+        if let Ok(mut guard) = INSTANCE_CACHE.lock() {
+            *guard = Some((key, result.clone()));
+        }
+    }
+    Ok(result)
 }
 pub fn launch_url(id: &str) -> Result<String, String> {
     if !id.starts_with("local:")
@@ -197,28 +294,13 @@ pub(crate) fn any_minecraft_running(javas: &[(u32, Option<PathBuf>)]) -> bool {
     running_in(&base.join("app.db"), &base, javas).unwrap_or(true)
 }
 
-type FileStamp = (Option<std::time::SystemTime>, u64);
-
 struct RunningCache {
     db: PathBuf,
     base_lower: String,
     db_stamp: FileStamp,
-    wal_stamp: Option<FileStamp>,
+    wal_stamp: FileStamp,
     recorded: Vec<u32>,
     runtimes_lower: Vec<String>,
-}
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    std::fs::metadata(path)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| (m.modified().ok(), m.len()))
-}
-
-fn wal_path(db: &Path) -> PathBuf {
-    let mut name = db.as_os_str().to_owned();
-    name.push("-wal");
-    PathBuf::from(name)
 }
 
 fn running_cache() -> &'static std::sync::Mutex<Option<RunningCache>> {
@@ -232,10 +314,10 @@ fn running_in(db: &Path, base: &Path, javas: &[(u32, Option<PathBuf>)]) -> Resul
     if javas.is_empty() {
         return Ok(false);
     }
-    let Some(db_stamp) = file_stamp(db) else {
+    let (db_stamp, wal_stamp) = db_and_wal_stamps(db);
+    if db_stamp.is_none() {
         return Err("no Modrinth database".into());
-    };
-    let wal_stamp = file_stamp(&wal_path(db));
+    }
     let lower = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
     let mut slot = running_cache().lock().unwrap_or_else(|e| e.into_inner());
     let base_lower = lower(base);
@@ -489,5 +571,62 @@ mod tests {
         assert!(i[0].global_pre_launch);
         assert_eq!(i[0].pre_launch, "existing custom hook");
         assert!(i[0].sync_resources);
+    }
+    #[test]
+    fn merges_all_three_sync_features_and_handles_empty_settings() {
+        let t = Temp::new();
+        let db = database(&t);
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "DELETE FROM settings;
+             INSERT INTO sync_feature_settings VALUES
+               ('resource_packs',1,1),
+               ('game_options',1,0),
+               ('multiplayer_servers',0,1);
+             INSERT INTO instance_sync_preferences VALUES
+               ('local:test','game_options',1),
+               ('local:test','multiplayer_servers',1);",
+        )
+        .unwrap();
+        let i = read_instances(&db, &t.0).unwrap();
+        assert_eq!(i.len(), 1);
+        assert!(i[0].sync_resources);
+        assert!(i[0].sync_options);
+        assert!(!i[0].sync_servers);
+        assert_eq!(i[0].pre_launch, "");
+        assert!(!i[0].global_pre_launch);
+        c.execute(
+            "INSERT INTO instance_sync_preferences VALUES('local:test','resource_packs',0)",
+            [],
+        )
+        .unwrap();
+        let i = read_instances(&db, &t.0).unwrap();
+        assert!(!i[0].sync_resources);
+    }
+    #[test]
+    fn wal_cache_hit_avoids_shm_writes_and_handles_schema_errors() {
+        let t = Temp::new();
+        let db = database(&t);
+        let c = Connection::open(&db).unwrap();
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        c.execute("UPDATE instances SET name='SMB-WAL'", [])
+            .unwrap();
+        // Keep connection open so WAL remains active while reading.
+        let first = read_instances(&db, &t.0).unwrap();
+        assert_eq!(first[0].name, "SMB-WAL");
+        let shm = t.0.join("app.db-shm");
+        let shm_before = fs::metadata(&shm)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let second = read_instances(&db, &t.0).unwrap();
+        let shm_after = fs::metadata(&shm)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        assert_eq!(first, second);
+        assert_eq!(shm_before, shm_after);
+        // Schema drift still fails closed.
+        c.execute("DROP TABLE sync_feature_settings", []).unwrap();
+        assert!(read_instances(&db, &t.0).is_err());
     }
 }

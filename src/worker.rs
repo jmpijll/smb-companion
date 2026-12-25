@@ -606,7 +606,7 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    status.lock().unwrap().error = e;
+                    update_status(&status, |s| s.error = e);
                     break 'tick Some(Duration::from_millis(900));
                 }
             };
@@ -620,7 +620,7 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                     {
                         Ok(v) => v,
                         Err(e) => {
-                            status.lock().unwrap().error = e;
+                            update_status(&status, |s| s.error = e);
                             break 'tick Some(Duration::from_millis(900));
                         }
                     };
@@ -638,8 +638,9 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
             };
             let map = map.as_str();
             if queue == 0 {
-                status.lock().unwrap().error =
-                    "Waiting for League to identify the game mode.".into();
+                update_status(&status, |s| {
+                    s.error = "Waiting for League to identify the game mode.".into();
+                });
                 break 'tick Some(Duration::from_millis(900));
             }
             if client::is_tft(queue) {

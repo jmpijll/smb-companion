@@ -39,6 +39,14 @@ pub struct Entry {
     pub mutable: bool,
     pub content: Content,
 }
+impl Entry {
+    pub fn size(&self) -> u64 {
+        match &self.content {
+            Content::Download { size, .. } => *size,
+            Content::Inline(b) => b.len() as u64,
+        }
+    }
+}
 pub type Pack = BTreeMap<String, Entry>;
 
 pub fn version(value: &str) -> Result<[u32; 3], String> {
@@ -123,7 +131,8 @@ pub fn read_pack(bytes: &[u8], expected: &PackRef) -> Result<Pack, String> {
         let mut file = archive
             .by_name("modrinth.index.json")
             .map_err(|_| "The pack has no Modrinth manifest.")?;
-        limited(&mut file, 4 * 1024 * 1024)?
+        let hint = file.size();
+        limited(&mut file, 4 * 1024 * 1024, hint)?
     };
     let manifest: serde_json::Value =
         serde_json::from_slice(&index).map_err(|_| "The Modrinth pack manifest is unreadable.")?;
@@ -216,7 +225,8 @@ pub fn read_pack(bytes: &[u8], expected: &PackRef) -> Result<Pack, String> {
             };
             target(&path)?;
             check_case(&mut paths, &path)?;
-            let data = limited(&mut file, MAX_FILE)?;
+            let hint = file.size();
+            let data = limited(&mut file, MAX_FILE, hint)?;
             total = total
                 .checked_add(data.len() as u64)
                 .filter(|s| *s <= MAX_TOTAL)
@@ -237,8 +247,9 @@ pub fn read_pack(bytes: &[u8], expected: &PackRef) -> Result<Pack, String> {
     }
     Ok(pack)
 }
-fn limited(reader: &mut impl Read, max: u64) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
+fn limited(reader: &mut impl Read, max: u64, hint: u64) -> Result<Vec<u8>, String> {
+    let capacity = hint.min(max).min(64 * 1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
     reader
         .take(max + 1)
         .read_to_end(&mut bytes)
@@ -248,7 +259,7 @@ fn limited(reader: &mut impl Read, max: u64) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
-fn hex(value: &str, len: usize) -> bool {
+pub(crate) fn hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()
