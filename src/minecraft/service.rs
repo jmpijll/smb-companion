@@ -34,7 +34,7 @@ impl Default for Settings {
         }
     }
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct View {
     pub instances: Vec<Instance>,
     pub selected: Option<Instance>,
@@ -113,6 +113,18 @@ pub struct Handle {
     view: Arc<Mutex<View>>,
     tx: mpsc::SyncSender<Action>,
     live: bool,
+}
+
+fn update_view<R>(view: &Arc<Mutex<View>>, f: impl FnOnce(&mut View) -> R) -> R {
+    let mut v = view.lock().unwrap();
+    let before = v.clone();
+    let out = f(&mut v);
+    let changed = *v != before;
+    drop(v);
+    if changed {
+        system::request_ui_repaint_if_visible();
+    }
+    out
 }
 
 fn settings_path() -> PathBuf {
@@ -241,10 +253,11 @@ impl Handle {
                     let config = settings.lock().unwrap().clone();
                     let quiet = matches!(action, Action::Look | Action::Background);
                     if !quiet {
-                        let mut v = view.lock().unwrap();
-                        v.busy = true;
-                        v.error.clear();
-                        v.title = "Checking".into();
+                        update_view(&view, |v| {
+                            v.busy = true;
+                            v.error.clear();
+                            v.title = "Checking".into();
+                        });
                     }
                     let result = match action {
                         Action::Discover | Action::Look => refresh(&config, &view, quiet),
@@ -252,8 +265,7 @@ impl Handle {
                         Action::Background => background(&config, &view),
                         _ => perform(&config, action, &view),
                     };
-                    {
-                        let mut v = view.lock().unwrap();
+                    update_view(&view, |v| {
                         v.busy = false;
                         match (&result, quiet) {
                             (Err(e), true) if matches!(action, Action::Background) => {
@@ -265,7 +277,7 @@ impl Handle {
                             }
                             _ => {}
                         }
-                    }
+                    });
                     remember_choice(&settings, &view);
                 }
             });
@@ -335,20 +347,20 @@ fn choose<'a>(instances: &'a [Instance], id: &str) -> Option<&'a Instance> {
 
 fn refresh(config: &Settings, view: &Arc<Mutex<View>>, quiet: bool) -> Result<(), String> {
     let missing = modrinth::missing();
-    {
-        let mut v = view.lock().unwrap();
+    update_view(view, |v| {
         v.modrinth_missing = missing;
         v.discovered = true;
-    }
+    });
     if missing {
-        let mut v = view.lock().unwrap();
-        v.instances.clear();
-        v.selected = None;
+        update_view(view, |v| {
+            v.instances.clear();
+            v.selected = None;
+        });
         return Ok(());
     }
     let d = modrinth::discover().inspect_err(|e| {
         if !quiet {
-            view.lock().unwrap().error = e.clone();
+            update_view(view, |v| v.error = e.clone());
         }
     })?;
     publish_discovery(config, d, view, quiet)?;
@@ -356,7 +368,7 @@ fn refresh(config: &Settings, view: &Arc<Mutex<View>>, quiet: bool) -> Result<()
         // Just the small feed, so the page can say whether an update waits.
         let cache = system::data_dir().join("minecraft-cache");
         if let Ok(channel) = Source::new(channel_location(), cache).channel() {
-            view.lock().unwrap().latest = channel.pack.version;
+            update_view(view, |v| v.latest = channel.pack.version);
         }
     }
     Ok(())
@@ -367,7 +379,7 @@ fn refresh(config: &Settings, view: &Arc<Mutex<View>>, quiet: bool) -> Result<()
 /// picks the new instance up by itself.
 fn install(view: &Arc<Mutex<View>>) -> Result<(), String> {
     let executable = modrinth::executable()?;
-    view.lock().unwrap().title = "Downloading".into();
+    update_view(view, |v| v.title = "Downloading".into());
     let cache = system::data_dir().join("minecraft-cache");
     let source = Source::new(channel_location(), cache.clone());
     let channel = source.channel()?;
@@ -383,9 +395,10 @@ fn install(view: &Arc<Mutex<View>>) -> Result<(), String> {
         "Handed SMB pack {} to Modrinth to install.",
         channel.pack.version
     ));
-    let mut v = view.lock().unwrap();
-    v.installing = true;
-    v.latest = channel.pack.version.clone();
+    update_view(view, |v| {
+        v.installing = true;
+        v.latest = channel.pack.version.clone();
+    });
     Ok(())
 }
 
@@ -448,26 +461,27 @@ fn publish_discovery(
             None
         })
     })();
-    let mut v = view.lock().unwrap();
-    v.discovered = true;
-    v.instances = d.instances;
-    v.selected = selected.clone();
-    v.error.clear();
-    if !v.instances.is_empty() {
-        v.installing = false;
-    }
-    v.hook_ready = selected.as_ref().is_some_and(hook_ready);
-    // Discovery remains available even when validation requires recovery. The
-    // player must be able to select this instance and invoke Check/Repair.
-    let managed_version = managed_result.unwrap_or_else(|e| {
-        v.error = e;
-        None
+    update_view(view, |v| {
+        v.discovered = true;
+        v.instances = d.instances;
+        v.selected = selected.clone();
+        v.error.clear();
+        if !v.instances.is_empty() {
+            v.installing = false;
+        }
+        v.hook_ready = selected.as_ref().is_some_and(hook_ready);
+        // Discovery remains available even when validation requires recovery. The
+        // player must be able to select this instance and invoke Check/Repair.
+        let managed_version = managed_result.unwrap_or_else(|e| {
+            v.error = e;
+            None
+        });
+        if let Some(i) = selected {
+            v.version = managed_version.unwrap_or(i.imported_version);
+        } else if !v.installing {
+            v.version.clear();
+        }
     });
-    if let Some(i) = selected {
-        v.version = managed_version.unwrap_or(i.imported_version);
-    } else if !v.installing {
-        v.version.clear();
-    }
     Ok(())
 }
 fn selected(config: &Settings) -> Result<(PathBuf, Instance), String> {
@@ -560,11 +574,10 @@ fn synchronize(
     channel::version(installed)?;
     let channel = source.channel()?;
     let wanted = target(&channel, installed, explicit)?;
-    {
-        let mut v = view.lock().unwrap();
+    update_view(view, |v| {
         v.version = installed.into();
         v.latest = channel.pack.version.clone();
-    }
+    });
     // A newer unmanaged pack cannot be proved by an older channel. Never downgrade or claim validation.
     if channel::version(installed)? > channel::version(&channel.pack.version)? {
         return Err("Your instance is newer than the stable SMB channel. It was left untouched; use Modrinth directly until its exact release is in the channel.".into());
@@ -603,11 +616,10 @@ fn synchronize(
         source.archive(chosen)?
     };
     filter_native(&mut next, i);
-    {
-        let mut v = view.lock().unwrap();
+    update_view(view, |v| {
         v.busy = true;
         v.title = "Updating".into();
-    }
+    });
     let files = source.materialize(&next, &owned, &i.directory)?;
     // Re-read authoritative native profile metadata after downloads, before any mutation.
     let fresh = revalidate()?;
@@ -630,7 +642,7 @@ fn synchronize(
             chosen.version, report.written, report.removed, report.preserved
         ));
     }
-    view.lock().unwrap().version = chosen.version.clone();
+    update_view(view, |v| v.version = chosen.version.clone());
     Ok(())
 }
 fn perform(config: &Settings, action: Action, view: &Arc<Mutex<View>>) -> Result<(), String> {
@@ -659,7 +671,7 @@ fn perform(config: &Settings, action: Action, view: &Arc<Mutex<View>>) -> Result
     }
     ensure_consistent(&fresh.directory)?;
     modrinth::handoff(&executable, &i.id)?;
-    view.lock().unwrap().launched = Some(Instant::now());
+    update_view(view, |v| v.launched = Some(Instant::now()));
     Ok(())
 }
 fn ensure_consistent(profile: &Path) -> Result<(), String> {

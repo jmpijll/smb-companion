@@ -12,8 +12,9 @@ name = "smb-lol"
 path = "src/main.rs"
 
 [dependencies]
-eframe = "0.33"
-egui = "0.33"
+eframe = { version = "0.33", default-features = false, features = ["glow", "accesskit"] }
+egui = { version = "0.33", default-features = false }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 raw-window-handle = "0.6"
 ring = "0.17"
@@ -28,9 +29,11 @@ tray-icon = "0.21"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

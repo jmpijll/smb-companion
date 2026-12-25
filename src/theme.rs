@@ -5,6 +5,7 @@ use eframe::egui::{
     self, epaint::Vertex, text::LayoutJob, Align, Color32, FontFamily, FontId, Mesh, Pos2, Rect,
     Response, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui, Vec2,
 };
+use std::sync::OnceLock;
 
 // §6.1 primary
 pub const PINK: Color32 = Color32::from_rgb(0xF9, 0x10, 0x79);
@@ -27,18 +28,23 @@ pub const ANGLE: f32 = 12.0;
 pub const RADIUS: u8 = 4;
 
 pub fn display() -> FontFamily {
-    FontFamily::Name("display".into())
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("display".into())).clone()
 }
 pub fn display_bold() -> FontFamily {
-    FontFamily::Name("display-bold".into())
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("display-bold".into()))
+        .clone()
 }
 pub fn semibold() -> FontFamily {
-    FontFamily::Name("semibold".into())
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("semibold".into()))
+        .clone()
 }
 
 /// §9: Barlow Condensed for display, Inter for body/UI. Both SIL OFL 1.1, bundled.
 pub fn install(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = egui::FontDefinitions::empty();
     let mut add = |name: &str, bytes: &'static [u8]| {
         fonts
             .font_data
@@ -57,22 +63,21 @@ pub fn install(ctx: &egui::Context) {
         "barlow-extrabold",
         include_bytes!("../assets/fonts/BarlowCondensed-ExtraBold.ttf"),
     );
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
-    let family = |first: &str| {
-        let mut list = vec![first.to_owned()];
-        list.extend(fallback.iter().cloned());
-        list
-    };
     fonts
         .families
-        .insert(FontFamily::Proportional, family("inter"));
-    fonts.families.insert(semibold(), family("inter-semibold"));
-    fonts
-        .families
-        .insert(display(), family("barlow-black-italic"));
-    fonts
-        .families
-        .insert(display_bold(), family("barlow-extrabold"));
+        .insert(FontFamily::Proportional, vec!["inter".to_owned()]);
+    fonts.families.insert(
+        semibold(),
+        vec!["inter-semibold".to_owned(), "inter".to_owned()],
+    );
+    fonts.families.insert(
+        display(),
+        vec!["barlow-black-italic".to_owned(), "inter".to_owned()],
+    );
+    fonts.families.insert(
+        display_bold(),
+        vec!["barlow-extrabold".to_owned(), "inter".to_owned()],
+    );
     ctx.set_fonts(fonts);
 
     let mut v = egui::Visuals::dark();
@@ -210,25 +215,28 @@ pub fn cut_panel(ui: &mut Ui, accent: bool, add: impl FnOnce(&mut Ui)) {
 
 /// Unit-radius outline of the provisional SMB shuriken mark (§8.2). Matches
 /// tools/make_icons.py so the app icon and the in-app mark are identical.
-pub fn shuriken_outline() -> Vec<Vec2> {
-    let polar = |deg: f32, r: f32| Vec2::angled(deg.to_radians()) * r;
-    let steps = 10;
-    let mut out = Vec::with_capacity(4 * steps * 2);
-    for k in 0..4 {
-        let base = 45. + 90. * k as f32;
-        let prev = polar(base - 45., 0.24);
-        let tip = polar(base, 1.);
-        let next = polar(base + 45., 0.24);
-        for i in 0..steps {
-            out.push(prev + (tip - prev) * (i as f32 / steps as f32));
+pub fn shuriken_outline() -> &'static [Vec2] {
+    static OUTLINE: OnceLock<Vec<Vec2>> = OnceLock::new();
+    OUTLINE.get_or_init(|| {
+        let polar = |deg: f32, r: f32| Vec2::angled(deg.to_radians()) * r;
+        let steps = 10;
+        let mut out = Vec::with_capacity(4 * steps * 2);
+        for k in 0..4 {
+            let base = 45. + 90. * k as f32;
+            let prev = polar(base - 45., 0.24);
+            let tip = polar(base, 1.);
+            let next = polar(base + 45., 0.24);
+            for i in 0..steps {
+                out.push(prev + (tip - prev) * (i as f32 / steps as f32));
+            }
+            for i in 0..steps {
+                let t = i as f32 / steps as f32;
+                let pull = 1. - 0.28 * (std::f32::consts::PI * t).sin();
+                out.push((tip + (next - tip) * t) * pull);
+            }
         }
-        for i in 0..steps {
-            let t = i as f32 / steps as f32;
-            let pull = 1. - 0.28 * (std::f32::consts::PI * t).sin();
-            out.push((tip + (next - tip) * t) * pull);
-        }
-    }
-    out
+        out
+    })
 }
 
 /// Draws the shuriken centred in `rect`, rotated by `turn` radians.
@@ -243,7 +251,7 @@ pub fn paint_shuriken(
     let r = rect.width().min(rect.height()) * 0.5;
     let (s, co) = turn.sin_cos();
     let pts: Vec<Pos2> = shuriken_outline()
-        .into_iter()
+        .iter()
         .map(|v| c + Vec2::new(v.x * co - v.y * s, v.x * s + v.y * co) * r)
         .collect();
     // The star is star-shaped around its centre, so a triangle fan fills it.
@@ -380,10 +388,20 @@ pub fn button(ui: &mut Ui, label: &str, primary: bool) -> Response {
 /// A button that is greyed out and ignores clicks unless `enabled`, without a
 /// nested scope (which would break a wrapping row of buttons).
 pub fn button_if(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Response {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_uppercase(), FontId::new(11.5, semibold()), WHITE);
-    let size = Vec2::new(galley.size().x + 28. + 1.6 * 11.5, 30.);
+    let upper = label.to_uppercase();
+    let mut job = LayoutJob::default();
+    job.append(
+        &upper,
+        0.,
+        TextFormat {
+            font_id: FontId::new(11.5, semibold()),
+            color: Color32::PLACEHOLDER,
+            extra_letter_spacing: 1.6,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let size = Vec2::new(galley.size().x + 28., 30.);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -403,19 +421,8 @@ pub fn button_if(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Resp
         dim(fill, enabled),
         Stroke::new(1.0_f32, dim(stroke, enabled)),
     ));
-    let mut job = LayoutJob::default();
-    job.append(
-        &label.to_uppercase(),
-        0.,
-        TextFormat {
-            font_id: FontId::new(11.5, semibold()),
-            color: dim(ink, enabled),
-            extra_letter_spacing: 1.6,
-            ..Default::default()
-        },
-    );
-    let g = ui.painter().layout_job(job);
-    ui.painter().galley(rect.center() - g.size() / 2., g, WHITE);
+    let text_pos = rect.center() - galley.size() / 2.;
+    p.galley(text_pos, galley, dim(ink, enabled));
     focus_ring(ui, &response, rect);
     response
 }
@@ -673,11 +680,13 @@ pub fn headline<R>(ui: &mut Ui, title: &str, on: bool, action: impl FnOnce(&mut 
 /// Everything a player rarely needs, folded away. A pink dot on the header is
 /// the only sign of a problem.
 pub fn advanced(ui: &mut Ui, id: &str, problem: bool, add: impl FnOnce(&mut Ui)) {
+    static DEFAULT_OPEN: OnceLock<bool> = OnceLock::new();
+    let default_open = *DEFAULT_OPEN.get_or_init(|| std::env::args().any(|a| a == "--advanced"));
     ui.add_space(10.);
     let header = egui::CollapsingHeader::new(label_job("Advanced", false, STEEL))
         .id_salt(id)
         // Screenshots of the folded-away part (development aid).
-        .default_open(std::env::args().any(|a| a == "--advanced"))
+        .default_open(default_open)
         .icon(collapse_icon)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.;

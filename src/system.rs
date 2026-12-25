@@ -18,11 +18,13 @@ use windows_sys::Win32::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, RECT,
         SYSTEMTIME,
     },
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
         },
+        LibraryLoader::GetModuleHandleW,
         Registry::{
             RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
             RRF_RT_REG_SZ,
@@ -36,10 +38,12 @@ use windows_sys::Win32::{
         },
     },
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, SetForegroundWindow,
-        SetWindowPos, ShowWindow, SystemParametersInfoW, ASFW_ANY, SPI_GETWORKAREA, SWP_HIDEWINDOW,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-        SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+        AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowRect, IsIconic, IsWindowVisible, PostMessageW, RegisterClassW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+        ASFW_ANY, HWND_MESSAGE, MSG, SPI_GETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE,
+        SW_SHOWNOACTIVATE, WM_APP, WNDCLASSW,
     },
 };
 
@@ -57,16 +61,50 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// eframe insists on showing is never visible on any monitor.
 pub const OFFSCREEN: f32 = -32000.;
 
+pub const WM_APP_SHOW: u32 = WM_APP + 1;
+pub const WM_APP_TOOLTIP: u32 = WM_APP + 2;
+pub const WM_APP_QUIT: u32 = WM_APP + 3;
+
+fn instance_name(base: &str) -> String {
+    static SUFFIX: OnceLock<String> = OnceLock::new();
+    let suffix = SUFFIX.get_or_init(|| {
+        std::env::var("SMB_INSTANCE_SUFFIX")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .unwrap_or_default()
+    });
+    if suffix.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}.{suffix}")
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static NOTIFY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static QUIT: AtomicBool = AtomicBool::new(false);
+static WINDOW_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static PENDING_SHOW: AtomicBool = AtomicBool::new(false);
+static TOOLTIP_PENDING: AtomicBool = AtomicBool::new(false);
+static UI_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UI_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 
 /// Set when the installer/uninstaller (via `--quit`) asked this copy to exit.
 pub fn quit_requested() -> bool {
     QUIT.load(Ordering::SeqCst)
+}
+
+pub fn request_quit() {
+    QUIT.store(true, Ordering::SeqCst);
 }
 
 pub fn set_window(hwnd: isize) {
@@ -76,6 +114,150 @@ fn hwnd() -> Option<HWND> {
     match WINDOW.load(Ordering::SeqCst) {
         0 => None,
         h => Some(h as HWND),
+    }
+}
+
+pub fn set_ui_context(ctx: Option<eframe::egui::Context>) {
+    UI_ACTIVE.store(ctx.is_some(), Ordering::SeqCst);
+    *UI_CTX.lock().unwrap_or_else(|e| e.into_inner()) = ctx;
+}
+
+pub fn ui_active() -> bool {
+    UI_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn request_ui_repaint() {
+    let ctx = UI_CTX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
+}
+
+pub fn request_ui_repaint_if_visible() {
+    if window_visible() {
+        request_ui_repaint();
+    }
+}
+
+pub fn mark_window_initialized() {
+    WINDOW_INITIALIZED.store(true, Ordering::SeqCst);
+}
+
+pub fn window_initialized() -> bool {
+    WINDOW_INITIALIZED.load(Ordering::SeqCst)
+}
+
+pub fn clear_tooltip_pending() {
+    TOOLTIP_PENDING.store(false, Ordering::SeqCst);
+}
+
+pub fn consume_pending_show() -> bool {
+    PENDING_SHOW.swap(false, Ordering::SeqCst)
+}
+
+pub fn post_notify(msg: u32) -> bool {
+    let h = NOTIFY_WINDOW.load(Ordering::SeqCst);
+    if h == 0 {
+        return false;
+    }
+    unsafe { PostMessageW(h as HWND, msg, 0, 0) != 0 }
+}
+
+/// Push-on-change notification from background workers: coalesces tray tooltip
+/// refreshes onto the main thread and wakes the UI only when it is visible.
+pub fn notify_status_changed() {
+    if TOOLTIP_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+        && !post_notify(WM_APP_TOOLTIP)
+    {
+        TOOLTIP_PENDING.store(false, Ordering::SeqCst);
+    }
+    if window_visible() {
+        request_ui_repaint();
+    }
+}
+
+/// Message-only window owned by the main thread so background events and tray
+/// tooltip updates wake either the headless Win32 loop or winit's loop without
+/// timers or polling.
+pub struct NotifyWindow(isize);
+
+impl NotifyWindow {
+    pub fn create(
+        wnd_proc: unsafe extern "system" fn(HWND, u32, usize, isize) -> isize,
+    ) -> Option<Self> {
+        unsafe {
+            let class_name = wide("SMBCompanionNotifyWindow");
+            let hinstance = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: class_name.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let h = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                wide("SMB Companion Notify").as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                hinstance,
+                null(),
+            );
+            if h.is_null() {
+                return None;
+            }
+            NOTIFY_WINDOW.store(h as isize, Ordering::SeqCst);
+            Some(Self(h as isize))
+        }
+    }
+}
+
+impl Drop for NotifyWindow {
+    fn drop(&mut self) {
+        NOTIFY_WINDOW.store(0, Ordering::SeqCst);
+        unsafe {
+            DestroyWindow(self.0 as HWND);
+        }
+    }
+}
+
+/// Pure Win32 message loop used in `--background` / tray-only mode before the
+/// user ever asks to open the OpenGL window.
+pub fn pump_messages_until(should_stop: impl Fn() -> bool) {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while !should_stop() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Work-area height (in physical pixels) of the monitor hosting the window, or
+/// the primary monitor before the window exists.
+pub fn work_area_height_px() -> Option<i32> {
+    unsafe {
+        if let Some(h) = hwnd() {
+            let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+            if !monitor.is_null() {
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    return Some(info.rcWork.bottom - info.rcWork.top);
+                }
+            }
+        }
+        let mut work: RECT = std::mem::zeroed();
+        (SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) != 0)
+            .then_some(work.bottom - work.top)
     }
 }
 
@@ -113,7 +295,12 @@ pub fn park_window() {
 /// Shows the window because the player explicitly asked for it (tray click,
 /// tray menu, or launching the app again).
 pub fn show_window() {
-    let Some(h) = hwnd() else { return };
+    let Some(h) = hwnd() else {
+        if !post_notify(WM_APP_SHOW) {
+            PENDING_SHOW.store(true, Ordering::SeqCst);
+        }
+        return;
+    };
     unsafe {
         let mut win: RECT = std::mem::zeroed();
         GetWindowRect(h, &mut win);
@@ -130,6 +317,8 @@ pub fn show_window() {
         );
         SetForegroundWindow(h);
     }
+    mark_window_initialized();
+    request_ui_repaint();
 }
 
 /// Fallback when no tray icon exists: minimized, never activated.
@@ -143,11 +332,15 @@ pub fn minimize_quietly() {
 /// running copy is asked to show its window (the player launched us again).
 pub fn claim_single_instance(quiet: bool) -> bool {
     unsafe {
-        let name = wide(MUTEX);
+        let name = wide(&instance_name(MUTEX));
         let mutex = CreateMutexW(null(), 0, name.as_ptr());
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
             if !quiet {
-                let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide(SHOW_EVENT).as_ptr());
+                let ev = OpenEventW(
+                    EVENT_MODIFY_STATE,
+                    0,
+                    wide(&instance_name(SHOW_EVENT)).as_ptr(),
+                );
                 if !ev.is_null() {
                     AllowSetForegroundWindow(ASFW_ANY);
                     SetEvent(ev);
@@ -157,14 +350,22 @@ pub fn claim_single_instance(quiet: bool) -> bool {
             return false;
         }
         // The mutex handle is intentionally kept for the life of the process.
-        let show = CreateEventW(null(), 0, 0, wide(SHOW_EVENT).as_ptr());
-        let quit = CreateEventW(null(), 0, 0, wide(QUIT_EVENT).as_ptr());
+        let show = CreateEventW(null(), 0, 0, wide(&instance_name(SHOW_EVENT)).as_ptr());
+        let quit = CreateEventW(null(), 0, 0, wide(&instance_name(QUIT_EVENT)).as_ptr());
         if !show.is_null() && !quit.is_null() {
             let events = [show as isize, quit as isize];
             std::thread::spawn(move || loop {
                 let handles = events.map(|h| h as _);
                 match WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) {
-                    0 => show_window(),
+                    0 => {
+                        if !post_notify(WM_APP_SHOW) {
+                            if hwnd().is_some() {
+                                show_window();
+                            } else {
+                                PENDING_SHOW.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
                     1 => {
                         QUIT.store(true, Ordering::SeqCst);
                         wake_for_quit();
@@ -177,12 +378,14 @@ pub fn claim_single_instance(quiet: bool) -> bool {
     }
 }
 
-/// egui only runs while the window is shown, so a hidden window is shown
-/// off-screen (never activated) for the few frames it takes to shut down and
-/// remove the tray icon cleanly.
+/// Wakes either the headless Win32 loop or a hidden eframe window so it shuts
+/// down and removes the tray icon cleanly.
 fn wake_for_quit() {
     let Some(h) = hwnd() else {
-        std::process::exit(0)
+        if post_notify(WM_APP_QUIT) {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        std::process::exit(0);
     };
     unsafe {
         SetWindowPos(
@@ -198,6 +401,7 @@ fn wake_for_quit() {
             ShowWindow(h, SW_SHOWNOACTIVATE);
         }
     }
+    request_ui_repaint();
     // Last resort if the UI does not get to it.
     std::thread::sleep(Duration::from_secs(5));
     std::process::exit(0);
@@ -207,8 +411,9 @@ fn wake_for_quit() {
 /// Returns true when no copy is running any more.
 pub fn quit_running_instance(timeout: Duration) -> bool {
     unsafe {
+        let mutex_name = wide(&instance_name(MUTEX));
         let running = || {
-            let m = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(MUTEX).as_ptr());
+            let m = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, mutex_name.as_ptr());
             if m.is_null() {
                 false
             } else {
@@ -219,7 +424,11 @@ pub fn quit_running_instance(timeout: Duration) -> bool {
         if !running() {
             return true;
         }
-        let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide(QUIT_EVENT).as_ptr());
+        let ev = OpenEventW(
+            EVENT_MODIFY_STATE,
+            0,
+            wide(&instance_name(QUIT_EVENT)).as_ptr(),
+        );
         if ev.is_null() {
             return false; // an older build without quit support
         }
@@ -449,11 +658,14 @@ pub fn portable_dir() -> Option<PathBuf> {
 /// Installed by the setup (its uninstaller sits next to the exe), so the
 /// app may update itself with a newer setup.
 pub fn installed() -> bool {
-    portable_dir().is_none()
-        && std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").is_file()))
-            .unwrap_or(false)
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        portable_dir().is_none()
+            && std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").is_file()))
+                .unwrap_or(false)
+    })
 }
 
 /// Portable: the exe's own folder. Installed: %APPDATA%\SMB\LoL Companion,

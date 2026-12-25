@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -37,6 +37,57 @@ thread_local! {
 /// Fixed window width; the height follows the content.
 pub const WIDTH: f32 = 420.;
 const MARGIN: f32 = 16.;
+const MAX_TEXTURES: usize = 64;
+const SHURIKEN_STEP: f32 = 0.55;
+const SHURIKEN_EASE_FRAC: f32 = 0.45;
+
+/// Background services and tray handle created before `eframe`/OpenGL so
+/// `--background` runs cleanly without a GPU context until the user opens it.
+pub struct Services {
+    pub live: bool,
+    pub settings: SharedSettings,
+    pub status: SharedStatus,
+    pub icons: Icons,
+    pub minecraft: MinecraftPage,
+    pub has_tray: bool,
+}
+
+pub fn init_services(live: bool, demo: bool, connect: bool) -> Services {
+    let demo = demo || std::env::args().any(|arg| arg == "--demo-minecraft");
+    let settings = Arc::new(Mutex::new(if live {
+        Settings::load()
+    } else {
+        Settings {
+            items: demo,
+            ..Default::default()
+        }
+    }));
+    let status = Arc::new(Mutex::new(if demo {
+        demo_status()
+    } else {
+        Status::default()
+    }));
+    let icons: Icons = Default::default();
+    if connect && live {
+        worker::start(settings.clone(), status.clone(), icons.clone());
+    }
+    if live {
+        update::start(status.clone());
+    }
+    let has_tray = live && create_tray(status.clone());
+    if has_tray {
+        update_tray_tooltip();
+    }
+    Services {
+        live,
+        settings,
+        status,
+        icons,
+        // `--screenshot <png> --live` also reads Modrinth (read-only at first).
+        minecraft: MinecraftPage::new(connect && !demo, demo || !connect),
+        has_tray,
+    }
+}
 
 pub struct Companion {
     live: bool,
@@ -46,8 +97,13 @@ pub struct Companion {
     status: SharedStatus,
     icons: Icons,
     textures: HashMap<String, Option<TextureHandle>>,
+    texture_order: VecDeque<String>,
     screenshot: Option<PathBuf>,
     start_hidden: bool,
+    ever_visible: bool,
+    last_requested_height: Option<f32>,
+    last_max_height: f32,
+    last_ppp: f32,
     capture_at: f64,
     frames: u32,
     quit: bool,
@@ -59,8 +115,8 @@ pub struct Companion {
 impl Companion {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        services: Services,
         screenshot: Option<PathBuf>,
-        demo: bool,
         connect: bool,
         start_hidden: bool,
     ) -> Self {
@@ -71,52 +127,32 @@ impl Companion {
                 system::set_window(w.hwnd.get());
             }
         }
+        system::set_ui_context(Some(cc.egui_ctx.clone()));
         let minecraft_selected =
             std::env::args().any(|arg| arg == "--minecraft" || arg == "--demo-minecraft");
-        let demo = demo || std::env::args().any(|arg| arg == "--demo-minecraft");
-        let live = screenshot.is_none() && !demo;
-        let settings = Arc::new(Mutex::new(if live {
-            Settings::load()
-        } else {
-            Settings {
-                items: demo,
-                ..Default::default()
-            }
-        }));
-        let status = Arc::new(Mutex::new(if demo {
-            demo_status()
-        } else {
-            Status::default()
-        }));
-        let icons: Icons = Default::default();
-        if connect && live {
-            worker::start(settings.clone(), status.clone(), icons.clone());
-        }
-        if live {
-            update::start(status.clone());
-        }
-        let mut app = Self {
+        let live = services.live;
+        Self {
             live,
             minecraft_selected,
-            // `--screenshot <png> --live` also reads Modrinth (read-only at first).
-            minecraft: MinecraftPage::new(connect && !demo, demo || !connect),
-            settings,
-            status,
-            icons,
+            minecraft: services.minecraft,
+            settings: services.settings,
+            status: services.status,
+            icons: services.icons,
             textures: HashMap::new(),
+            texture_order: VecDeque::new(),
             screenshot,
             start_hidden,
+            ever_visible: false,
+            last_requested_height: None,
+            last_max_height: 0.,
+            last_ppp: 0.,
             capture_at: if connect { 6.0 } else { 1.5 },
             frames: 0,
             quit: false,
-            has_tray: false,
+            has_tray: services.has_tray,
             autostart: live && system::autostart_enabled(),
             save_error: String::new(),
-        };
-        if live {
-            app.has_tray = create_tray(&cc.egui_ctx, app.status.clone());
         }
-        app
     }
 
     fn save(&mut self, mut s: Settings) {
@@ -135,7 +171,10 @@ impl Companion {
         if let Some(t) = self.textures.get(path) {
             return t.as_ref().map(TextureHandle::id);
         }
-        let bytes = self.icons.lock().unwrap().get(path).cloned()?;
+        // Take ownership of the raw bytes so they are freed immediately once
+        // uploaded, while keeping the key as `None` so `worker::fetch_icons`
+        // does not re-fetch it unless evicted below.
+        let bytes = self.icons.lock().unwrap().get_mut(path)?.take();
         let handle = bytes
             .and_then(|b| image::load_from_memory(&b).ok())
             .map(|img| {
@@ -147,8 +186,16 @@ impl Companion {
                     egui::TextureOptions::LINEAR,
                 )
             });
+        while self.textures.len() >= MAX_TEXTURES {
+            let Some(oldest) = self.texture_order.pop_front() else {
+                break;
+            };
+            self.textures.remove(&oldest);
+            self.icons.lock().unwrap().remove(&oldest);
+        }
         let id = handle.as_ref().map(TextureHandle::id);
         self.textures.insert(path.into(), handle);
+        self.texture_order.push_back(path.into());
         id
     }
 
@@ -519,8 +566,8 @@ impl eframe::App for Companion {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames += 1;
         if self.start_hidden && self.frames >= 2 {
-            // eframe shows the window after its first frame; it was off-screen
-            // and never activated. Tuck it away now.
+            // Fallback when no tray icon could be created: tuck the window away
+            // after eframe shows its first frame.
             self.start_hidden = false;
             if self.has_tray {
                 system::park_window();
@@ -528,6 +575,8 @@ impl eframe::App for Companion {
                 system::park_window();
                 system::minimize_quietly();
             }
+            self.ever_visible = true;
+            system::mark_window_initialized();
         }
         if self.screenshot.is_some() {
             self.capture(ctx);
@@ -547,15 +596,39 @@ impl eframe::App for Companion {
         }
         if self.quit {
             remove_tray();
+            system::set_ui_context(None);
+            return;
+        }
+        let visible = system::window_visible();
+        if visible && !self.ever_visible {
+            self.ever_visible = true;
+            system::mark_window_initialized();
+        }
+        if !visible && self.ever_visible && self.screenshot.is_none() {
+            return;
         }
         let mut config = self.settings.lock().unwrap().clone();
         let old = config.clone();
         let status = self.status.lock().unwrap().clone();
+        if self.minecraft_selected {
+            self.minecraft.begin_frame();
+        }
         let busy = if self.minecraft_selected {
             self.minecraft.busy()
         } else {
             status.busy
         };
+        let ppp = ctx.pixels_per_point();
+        let chrome_margin = ctx.input(|i| {
+            let vp = i.viewport();
+            match (vp.outer_rect, vp.inner_rect) {
+                (Some(o), Some(inn)) => (o.height() - inn.height()).max(0.) + 16.,
+                _ => 48.,
+            }
+        });
+        let max_height = system::work_area_height_px()
+            .map(|px| (px as f32 / ppp - chrome_margin).max(200.))
+            .unwrap_or(900.);
         let content = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -563,50 +636,68 @@ impl eframe::App for Companion {
                     .inner_margin(egui::Margin::symmetric(20, MARGIN as i8)),
             )
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    self.header(ui, busy);
-                    ui.add_space(14.);
-                    if self.minecraft_selected {
-                        self.minecraft.hero(ui);
-                    } else {
-                        self.hero(ui, &status, &config);
-                    }
-                    ui.add_space(12.);
-                    panel().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if self.minecraft_selected {
-                            self.minecraft.switches(ui);
-                        } else {
-                            self.switches(ui, &mut config, &status);
-                        }
-                        spaced_hairline(ui);
-                        self.startup(ui);
-                    });
-                    self.advanced(ui, ctx, &mut config, &status);
-                })
-                .response
-                .rect
-                .bottom()
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            self.header(ui, busy);
+                            ui.add_space(14.);
+                            if self.minecraft_selected {
+                                self.minecraft.hero(ui);
+                            } else {
+                                self.hero(ui, &status, &config);
+                            }
+                            ui.add_space(12.);
+                            panel().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if self.minecraft_selected {
+                                    self.minecraft.switches(ui);
+                                } else {
+                                    self.switches(ui, &mut config, &status);
+                                }
+                                spaced_hairline(ui);
+                                self.startup(ui);
+                            });
+                            self.advanced(ui, ctx, &mut config, &status);
+                        });
+                    })
+                    .content_size
+                    .y
             })
             .inner;
-        // The window is exactly as tall as what it shows: no resizing, no
-        // scrolling, no empty space.
-        let height = (content + MARGIN).ceil();
+        let mc_wakeup = if self.minecraft_selected {
+            let w = self.minecraft.next_wakeup();
+            self.minecraft.end_frame();
+            w
+        } else {
+            None
+        };
+        // Size the window to its content, clamped to the monitor work area.
+        // Never re-send an identical `InnerSize` if Windows clamped it smaller.
+        let desired = (content + MARGIN * 2.).ceil().min(max_height);
+        if (max_height - self.last_max_height).abs() >= 1. || (ppp - self.last_ppp).abs() >= 0.01 {
+            self.last_requested_height = None;
+            self.last_max_height = max_height;
+            self.last_ppp = ppp;
+        }
         let inner = ctx.input(|i| i.viewport().inner_rect.map(|r| r.height()));
-        if inner.is_some_and(|h| (h - height).abs() >= 1.) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(WIDTH, height)));
+        if should_request_resize(inner, desired, self.last_requested_height) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(WIDTH, desired)));
+            self.last_requested_height = Some(desired);
             ctx.request_repaint();
         }
         if config != old {
             self.save(config);
         }
-        // Repaint only while visible; animate only while working.
-        if busy {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        } else if status.phase == Phase::InGame {
-            ctx.request_repaint_after(Duration::from_secs(2));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(300));
+        // Event-driven while visible: only schedule timed repaints for the
+        // moving phase of the busy shuriken or active Minecraft wait timers.
+        if visible {
+            if busy {
+                let t = ctx.input(|i| i.time) as f32;
+                ctx.request_repaint_after(busy_repaint_delay(t));
+            } else if let Some(wait) = mc_wakeup {
+                ctx.request_repaint_after(wait);
+            }
         }
     }
 }
@@ -648,8 +739,14 @@ impl Companion {
 impl Drop for Companion {
     fn drop(&mut self) {
         self.status.lock().unwrap().stop = true;
+        system::set_ui_context(None);
         remove_tray();
     }
+}
+
+pub fn shutdown_tray_and_stop(status: &SharedStatus) {
+    status.lock().unwrap().stop = true;
+    remove_tray();
 }
 
 fn spaced_hairline(ui: &mut Ui) {
@@ -673,16 +770,64 @@ fn lane_name(lane: &str) -> &'static str {
     }
 }
 
+fn should_request_resize(inner: Option<f32>, desired: f32, last_requested: Option<f32>) -> bool {
+    if last_requested.is_some_and(|prev| (prev - desired).abs() < 1.) {
+        return false;
+    }
+    inner.is_some_and(|h| (h - desired).abs() >= 1.)
+}
+
 /// §24.2: the shuriken turns a quarter at a time, with a short ease.
 fn quarter_turns(t: f32) -> f32 {
-    let step = 0.55;
-    let n = (t / step).floor();
-    let f = ((t / step) - n).min(1.);
-    let ease = 1. - (1. - (f / 0.45).min(1.)).powi(3);
+    let n = (t / SHURIKEN_STEP).floor();
+    let f = ((t / SHURIKEN_STEP) - n).min(1.);
+    let ease = 1. - (1. - (f / SHURIKEN_EASE_FRAC).min(1.)).powi(3);
     (n + ease) * std::f32::consts::FRAC_PI_2
 }
 
-fn create_tray(ctx: &egui::Context, status: SharedStatus) -> bool {
+fn busy_repaint_delay(t: f32) -> Duration {
+    let pos = t.max(0.) / SHURIKEN_STEP;
+    let f = (pos - pos.floor()).clamp(0., 1.);
+    if f < SHURIKEN_EASE_FRAC {
+        let to_rest = (SHURIKEN_EASE_FRAC - f) * SHURIKEN_STEP;
+        Duration::from_secs_f32(to_rest.clamp(0.004, 0.033))
+    } else {
+        // Static dwell: sleep directly to the next step boundary.
+        let to_next = (1. - f) * SHURIKEN_STEP + 0.001;
+        Duration::from_secs_f32(to_next.max(0.016))
+    }
+}
+
+/// Fast 2x2 premultiplied-alpha box downsample from 64x64 to 32x32 without
+/// pulling in Lanczos3 at startup.
+fn downsample_64_to_32(src: &[u8]) -> Vec<u8> {
+    let mut dst = vec![0u8; 32 * 32 * 4];
+    for y in 0..32 {
+        for x in 0..32 {
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let i = ((y * 2 + dy) * 64 + (x * 2 + dx)) * 4;
+                    let pa = u32::from(src[i + 3]);
+                    r += u32::from(src[i]) * pa;
+                    g += u32::from(src[i + 1]) * pa;
+                    b += u32::from(src[i + 2]) * pa;
+                    a += pa;
+                }
+            }
+            let out = (y * 32 + x) * 4;
+            if a > 0 {
+                dst[out] = ((r + a / 2) / a).min(255) as u8;
+                dst[out + 1] = ((g + a / 2) / a).min(255) as u8;
+                dst[out + 2] = ((b + a / 2) / a).min(255) as u8;
+                dst[out + 3] = ((a + 2) / 4).min(255) as u8;
+            }
+        }
+    }
+    dst
+}
+
+fn create_tray(status: SharedStatus) -> bool {
     let menu = Menu::new();
     let open = MenuItem::new("Open SMB Companion", true, None);
     let quit = MenuItem::new("Quit", true, None);
@@ -695,10 +840,14 @@ fn create_tray(ctx: &egui::Context, status: SharedStatus) -> bool {
     let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon/shuriken-64.png")) else {
         return false;
     };
-    let img = img
-        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    let Ok(icon) = Icon::from_rgba(img.into_raw(), 32, 32) else {
+    let rgba = img.to_rgba8();
+    let icon = if rgba.width() == 64 && rgba.height() == 64 {
+        Icon::from_rgba(downsample_64_to_32(rgba.as_raw()), 32, 32)
+    } else {
+        let (w, h) = (rgba.width(), rgba.height());
+        Icon::from_rgba(rgba.into_raw(), w, h)
+    };
+    let Ok(icon) = icon else {
         return false;
     };
     let Ok(tray) = TrayIconBuilder::new()
@@ -718,20 +867,9 @@ fn create_tray(ctx: &egui::Context, status: SharedStatus) -> bool {
             tip: String::new(),
         })
     });
-    // A main-thread timer keeps the tooltip current while the window is
-    // hidden: hovering the tray icon answers "did it work?" without a click.
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(
-            std::ptr::null_mut(),
-            0,
-            2000,
-            Some(tray_tick),
-        );
-    }
 
     // These run on the main thread from the tray's own window procedure, so
-    // they work while the egui window is hidden and not painting.
-    let c = ctx.clone();
+    // they work both in headless Win32 mode and while the egui window is hidden.
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {
             button: MouseButton::Left,
@@ -740,24 +878,29 @@ fn create_tray(ctx: &egui::Context, status: SharedStatus) -> bool {
         } = event
         {
             system::show_window();
-            c.request_repaint();
         }
     }));
-    let c = ctx.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == open_id {
             system::show_window();
-            c.request_repaint();
         } else if event.id == quit_id {
             status.lock().unwrap().stop = true;
             remove_tray();
-            std::process::exit(0);
+            if system::ui_active() {
+                std::process::exit(0);
+            } else {
+                system::request_quit();
+                system::post_notify(system::WM_APP_QUIT);
+            }
         }
     }));
     true
 }
 
-unsafe extern "system" fn tray_tick(_: *mut std::ffi::c_void, _: u32, _: usize, _: u32) {
+/// Push-on-change tooltip refresh executed on the main thread when
+/// `WM_APP_TOOLTIP` arrives.
+pub fn update_tray_tooltip() {
+    system::clear_tooltip_pending();
     TRAY.with(|t| {
         let Ok(mut t) = t.try_borrow_mut() else {
             return;
@@ -827,5 +970,29 @@ fn demo_status() -> Status {
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamped_height_does_not_loop_resize_requests() {
+        // Windows clamped the window to 400 px even though content wanted 560 px.
+        assert!(should_request_resize(Some(400.), 560., None));
+        // Once 560 was requested, staying at 400 must not re-send InnerSize.
+        assert!(!should_request_resize(Some(400.), 560., Some(560.)));
+        // Changing desired height (e.g. expanding Advanced) sends a new request.
+        assert!(should_request_resize(Some(400.), 620., Some(560.)));
+    }
+
+    #[test]
+    fn busy_delay_dwells_directly_to_next_step() {
+        let ease = busy_repaint_delay(0.05);
+        assert!(ease <= Duration::from_millis(33));
+        // Halfway through the static dwell (f = 0.50), sleep straight to next step.
+        let dwell = busy_repaint_delay(SHURIKEN_STEP * 0.50);
+        assert!(dwell >= Duration::from_millis(260));
     }
 }

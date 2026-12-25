@@ -12,11 +12,14 @@ use std::time::{Duration, Instant};
 /// While something is on its way (Modrinth installing, the hook being
 /// pasted), Modrinth is looked at again on this interval: no refresh buttons.
 const LOOK_AGAIN: Duration = Duration::from_secs(4);
+const LAUNCHING_DISPLAY: Duration = Duration::from_secs(10);
 
 pub struct Page {
     handle: Handle,
     live: bool,
     preview_settings: Option<Settings>,
+    frame_view: Option<View>,
+    frame_settings: Option<Settings>,
     hook: Result<String, String>,
     copied: bool,
     error: String,
@@ -29,6 +32,8 @@ impl Page {
             handle: Handle::new(live, demo),
             live,
             preview_settings: None,
+            frame_view: None,
+            frame_settings: None,
             hook: std::env::current_exe()
                 .map_err(|e| format!("Could not find the companion executable: {e}"))
                 .and_then(|exe| modrinth::hook_command(&exe)),
@@ -38,24 +43,80 @@ impl Page {
         }
     }
 
-    pub fn busy(&self) -> bool {
-        self.handle.snapshot().busy
+    /// Snapshots `View` and `Settings` once so the whole frame shares them
+    /// instead of locking and cloning on every section.
+    pub fn begin_frame(&mut self) {
+        self.frame_view = Some(self.handle.snapshot());
+        self.frame_settings = Some(self.load_settings());
     }
 
-    /// Something went wrong that the player may want to look at.
-    pub fn problem(&self) -> bool {
-        !self.handle.snapshot().error.is_empty() || !self.error.is_empty()
+    pub fn end_frame(&mut self) {
+        self.frame_view = None;
+        self.frame_settings = None;
     }
 
-    fn settings(&self) -> Settings {
+    fn view(&self) -> std::borrow::Cow<'_, View> {
+        match &self.frame_view {
+            Some(v) => std::borrow::Cow::Borrowed(v),
+            None => std::borrow::Cow::Owned(self.handle.snapshot()),
+        }
+    }
+
+    fn load_settings(&self) -> Settings {
         self.preview_settings
             .clone()
             .unwrap_or_else(|| self.handle.settings())
     }
 
+    pub fn busy(&self) -> bool {
+        self.view().busy
+    }
+
+    /// Something went wrong that the player may want to look at.
+    pub fn problem(&self) -> bool {
+        !self.view().error.is_empty() || !self.error.is_empty()
+    }
+
+    /// Exact delay until the next time-driven transition on this page, or None
+    /// when it is completely idle.
+    pub fn next_wakeup(&self) -> Option<Duration> {
+        let view = self.view();
+        let mut wait: Option<Duration> = None;
+        if self.is_waiting(&view) && !view.busy {
+            wait = Some(
+                LOOK_AGAIN
+                    .saturating_sub(self.looked.elapsed())
+                    .max(Duration::from_millis(50)),
+            );
+        }
+        if let Some(launched) = view.launched {
+            let elapsed = launched.elapsed();
+            if elapsed < LAUNCHING_DISPLAY {
+                let left = LAUNCHING_DISPLAY
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(50));
+                wait = Some(wait.map_or(left, |w| w.min(left)));
+            }
+        }
+        wait
+    }
+
+    fn is_waiting(&self, view: &View) -> bool {
+        view.instances.is_empty()
+            || view.installing
+            || view.selected.as_ref().is_some_and(|i| !i.ready)
+            || (self.copied && !view.hook_ready)
+    }
+
+    fn settings(&self) -> Settings {
+        self.frame_settings
+            .clone()
+            .unwrap_or_else(|| self.load_settings())
+    }
+
     /// The state in a word, and the one button that matters.
     pub fn hero(&mut self, ui: &mut Ui) {
-        let view = self.handle.snapshot();
+        let view = self.view().into_owned();
         let ready = view.selected.as_ref().is_some_and(|i| i.ready);
         let mut action = None;
         cut_panel(ui, ready && !view.busy, |ui| {
@@ -98,16 +159,14 @@ impl Page {
         });
         // Something is still on its way: look again quietly instead of asking
         // the player to refresh.
-        let waiting = view.instances.is_empty()
-            || view.installing
-            || view.selected.as_ref().is_some_and(|i| !i.ready)
-            || (self.copied && !view.hook_ready);
-        if waiting && !view.busy && self.looked.elapsed() > LOOK_AGAIN {
+        if self.is_waiting(&view) && !view.busy && self.looked.elapsed() >= LOOK_AGAIN {
             self.looked = Instant::now();
             action.get_or_insert(Action::Look);
         }
-        let settings = self.settings();
-        self.commit(settings.clone(), settings, action);
+        if let Some(action) = action {
+            let settings = self.settings();
+            self.commit(settings.clone(), settings, Some(action));
+        }
     }
 
     /// The page's switch, inside the shared panel.
@@ -129,7 +188,7 @@ impl Page {
 
     /// Under Advanced: which instance, in one quiet line.
     pub fn details(&mut self, ui: &mut Ui) {
-        let view = self.handle.snapshot();
+        let view = self.view();
         if let Some(i) = &view.selected {
             text(
                 ui,
@@ -150,7 +209,7 @@ impl Page {
 
     /// Under Advanced: pack check and repair, the optional launch hook.
     pub fn buttons(&mut self, ui: &mut Ui) {
-        let view = self.handle.snapshot();
+        let view = self.view().into_owned();
         let mut settings = self.settings();
         let old = settings.clone();
         let mut action = None;
@@ -175,7 +234,8 @@ impl Page {
 
     /// Under Advanced: any problem.
     pub fn problems(&self, ui: &mut Ui) {
-        problem(ui, &self.handle.snapshot().error);
+        let view = self.view();
+        problem(ui, &view.error);
         problem(ui, &self.error);
     }
 
@@ -212,13 +272,19 @@ impl Page {
         // Preview settings are held in memory. Even an interactive demo cannot
         // persist preferences, start a worker action or touch a real profile.
         if !self.live {
-            self.preview_settings = Some(settings);
+            self.preview_settings = Some(settings.clone());
+            if self.frame_settings.is_some() {
+                self.frame_settings = Some(settings);
+            }
             return;
         }
         if settings != old {
-            if let Err(error) = self.handle.save(settings) {
+            if let Err(error) = self.handle.save(settings.clone()) {
                 self.error = error;
                 return;
+            }
+            if self.frame_settings.is_some() {
+                self.frame_settings = Some(settings);
             }
             self.error.clear();
         }

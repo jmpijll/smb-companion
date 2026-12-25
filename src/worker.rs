@@ -107,7 +107,7 @@ pub enum Phase {
     Paused,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Status {
     pub phase: Phase,
     /// League's own gameflow phase ("Lobby", "Matchmaking", ...).
@@ -158,13 +158,32 @@ const FLASH: u64 = 4;
 /// Swiftplay's own Flash.
 const FLASH_SWIFTPLAY: u64 = 74;
 
+fn update_status<R>(status: &SharedStatus, f: impl FnOnce(&mut Status) -> R) -> R {
+    let mut s = status.lock().unwrap();
+    let before = s.clone();
+    let out = f(&mut s);
+    let changed = *s != before;
+    drop(s);
+    if changed {
+        system::notify_status_changed();
+    }
+    out
+}
+
 fn fetch_icons(api: &Connection, icons: &Icons, paths: &[&str]) {
+    let mut added = false;
     for path in paths {
         if path.is_empty() || icons.lock().unwrap().contains_key(*path) {
             continue;
         }
         let bytes = api.bytes(path).ok().map(Arc::<[u8]>::from);
+        if bytes.is_some() {
+            added = true;
+        }
         icons.lock().unwrap().insert((*path).to_owned(), bytes);
+    }
+    if added {
+        system::request_ui_repaint_if_visible();
     }
 }
 
@@ -300,12 +319,13 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
         }
         let mut config = settings.lock().unwrap().clone();
         if !config.enabled || (!config.runes && !config.spells) {
-            let mut s = status.lock().unwrap();
-            s.phase = Phase::Paused;
-            s.busy = false;
-            s.title = "Paused".into();
-            s.detail = "Your League setup stays exactly as it is.".into();
-            s.activity = "Resume whenever you're ready".into();
+            update_status(&status, |s| {
+                s.phase = Phase::Paused;
+                s.busy = false;
+                s.title = "Paused".into();
+                s.detail = "Your League setup stays exactly as it is.".into();
+                s.activity = "Resume whenever you're ready".into();
+            });
             continue;
         }
         if connection.is_none() && last_discovery.elapsed() > Duration::from_secs(5) {
@@ -316,13 +336,14 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
             }
         }
         let Some(api) = connection.as_ref() else {
-            let mut s = status.lock().unwrap();
-            s.phase = Phase::Offline;
-            s.gameflow.clear();
-            s.busy = false;
-            s.title = "Waiting for League".into();
-            s.detail = "Open the client. We'll take it from here.".into();
-            s.activity = "Standing by".into();
+            update_status(&status, |s| {
+                s.phase = Phase::Offline;
+                s.gameflow.clear();
+                s.busy = false;
+                s.title = "Waiting for League".into();
+                s.detail = "Open the client. We'll take it from here.".into();
+                s.activity = "Standing by".into();
+            });
             active_key.clear();
             in_select = false;
             continue;
@@ -333,46 +354,53 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
                 connection = None;
                 meta = GameData::default();
                 system::log("The League client closed.");
-                let mut s = status.lock().unwrap();
-                s.phase = Phase::Offline;
-                s.gameflow.clear();
-                s.error.clear();
+                update_status(&status, |s| {
+                    s.phase = Phase::Offline;
+                    s.gameflow.clear();
+                    s.error.clear();
+                });
                 continue;
             }
         };
         if meta.is_empty() {
             meta = client::game_data(api);
             let keys = client::spell_keys(api);
-            if let Some(flash) = meta.spells.get(&FLASH).cloned() {
+            let flash = meta.spells.get(&FLASH).cloned();
+            if let Some(flash) = &flash {
                 fetch_icons(api, &icons, &[&flash.icon]);
-                status.lock().unwrap().flash_icon = Some(flash);
             }
-            status.lock().unwrap().keys = keys;
+            update_status(&status, |s| {
+                if let Some(flash) = flash {
+                    s.flash_icon = Some(flash);
+                }
+                s.keys = keys;
+            });
         }
-        status.lock().unwrap().gameflow = phase.clone();
+        update_status(&status, |s| s.gameflow = phase.clone());
         if phase != "ChampSelect" {
             active_key.clear();
             in_select = false;
             let in_game = matches!(phase.as_str(), "InProgress" | "Reconnect" | "GameStart");
-            let mut s = status.lock().unwrap();
-            s.busy = false;
-            s.error.clear();
-            if in_game {
-                // Poll gently while the game runs; nothing to do until it ends.
-                pause = Duration::from_secs(4);
-                s.phase = Phase::InGame;
-                s.title = "In game".into();
-                s.detail = "Keeping a low profile until you're back.".into();
-                s.activity = "Running quietly in the tray".into();
-            } else {
-                s.phase = Phase::Idle;
-                s.title = "Standing by".into();
-                s.detail = "Runes and spells land the moment you pick.".into();
-                s.activity = "League connected".into();
-            }
+            update_status(&status, |s| {
+                s.busy = false;
+                s.error.clear();
+                if in_game {
+                    // Poll gently while the game runs; nothing to do until it ends.
+                    pause = Duration::from_secs(4);
+                    s.phase = Phase::InGame;
+                    s.title = "In game".into();
+                    s.detail = "Keeping a low profile until you're back.".into();
+                    s.activity = "Running quietly in the tray".into();
+                } else {
+                    s.phase = Phase::Idle;
+                    s.title = "Standing by".into();
+                    s.detail = "Runes and spells land the moment you pick.".into();
+                    s.activity = "League connected".into();
+                }
+            });
             continue;
         }
-        status.lock().unwrap().phase = Phase::ChampSelect;
+        update_status(&status, |s| s.phase = Phase::ChampSelect);
         if !in_select {
             in_select = true;
             system::log("Champion select started.");
@@ -489,12 +517,13 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
         // Only runes and spells show as work in progress; an item set that is
         // still waiting for OP.GG retries quietly.
         if !done.settled(&config) {
-            let mut s = status.lock().unwrap();
-            s.busy = true;
-            s.title = "Sorting your setup".into();
-            s.detail = client::champion_label(&champion_name, &lane);
-            s.activity = "Fetching the recommended runes and spells".into();
-            s.setup = Some(setup.clone());
+            update_status(&status, |s| {
+                s.busy = true;
+                s.title = "Sorting your setup".into();
+                s.detail = client::champion_label(&champion_name, &lane);
+                s.activity = "Fetching the recommended runes and spells".into();
+                s.setup = Some(setup.clone());
+            });
         }
         // Swiftplay has its own Flash/Smite/Heal IDs and skips provider spells,
         // so they are applied even when recommendations cannot be fetched.
@@ -671,27 +700,28 @@ fn run(settings: SharedSettings, status: SharedStatus, icons: Icons) {
             }
         }
         fetch_icons(api, &icons, &setup_icons(&setup));
-        let mut s = status.lock().unwrap();
-        s.busy = false;
-        s.error = errors.join(" ");
-        if !s.error.is_empty() {
-            log_once(&mut logged, format!("Needs a hand: {}", s.error));
-        }
-        if done.settled(&config) {
-            s.title = "Setup applied".into();
-            s.detail = if setup.from_league {
-                "League's own picks. OP.GG was out of reach.".into()
+        update_status(&status, |s| {
+            s.busy = false;
+            s.error = errors.join(" ");
+            if !s.error.is_empty() {
+                log_once(&mut logged, format!("Needs a hand: {}", s.error));
+            }
+            if done.settled(&config) {
+                s.title = "Setup applied".into();
+                s.detail = if setup.from_league {
+                    "League's own picks. OP.GG was out of reach.".into()
+                } else {
+                    "That went reasonably well.".into()
+                };
+                s.activity = "Confirmed by the League client".into();
+                s.last_applied = system::local_time();
+                log_once(&mut logged, applied_line(&setup, &config));
             } else {
-                "That went reasonably well.".into()
-            };
-            s.activity = "Confirmed by the League client".into();
-            s.last_applied = system::local_time();
-            log_once(&mut logged, applied_line(&setup, &config));
-        } else {
-            s.title = "Needs a hand".into();
-            s.detail = "See the note below. We'll retry on our own.".into();
-        }
-        s.setup = Some(setup);
+                s.title = "Needs a hand".into();
+                s.detail = "See the note below. We'll retry on our own.".into();
+            }
+            s.setup = Some(setup);
+        });
     }
 }
 
@@ -720,9 +750,11 @@ fn watch_swap(
     if let Some(key) = flash_key(&now) {
         learn_flash(settings, config, key, "you moved it in champion select");
     }
-    if let Some(setup) = status.lock().unwrap().setup.as_mut() {
-        setup.spells.swap(0, 1);
-    }
+    update_status(status, |s| {
+        if let Some(setup) = s.setup.as_mut() {
+            setup.spells.swap(0, 1);
+        }
+    });
     *applied = Some(json!({"spell1Id": now["spell1Id"], "spell2Id": now["spell2Id"]}));
 }
 
