@@ -829,10 +829,10 @@ fn downsample_64_to_32(src: &[u8]) -> Vec<u8> {
                 }
             }
             let out = (y * 32 + x) * 4;
-            if a > 0 {
-                dst[out] = ((r + a / 2) / a).min(255) as u8;
-                dst[out + 1] = ((g + a / 2) / a).min(255) as u8;
-                dst[out + 2] = ((b + a / 2) / a).min(255) as u8;
+            if let Some(red) = (r + a / 2).checked_div(a) {
+                dst[out] = red.min(255) as u8;
+                dst[out + 1] = (g + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
+                dst[out + 2] = (b + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
                 dst[out + 3] = ((a + 2) / 4).min(255) as u8;
             }
         }
